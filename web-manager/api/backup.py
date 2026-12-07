@@ -3,15 +3,44 @@ Backup API - Backup management endpoints
 """
 from flask import Blueprint, request, jsonify, current_app, send_file
 from api.auth import token_required, admin_required, operator_required
+from models import audit_log
+from services.validation import is_valid_zone_file, named_conf_lock
 import os
+import re
 import tarfile
+import tempfile
 from datetime import datetime
 
 backup_api = Blueprint('backup_api', __name__, url_prefix='/api/backup')
 
+# Only files this API created are listed, served, restored or deleted. The name
+# arrives in the URL and is joined onto the backup directory.
+BACKUP_NAME_RE = re.compile(r'^dns-backup-\d{8}_\d{6}(?:-pre-restore)?\.tar\.gz\Z')
+
+
+def _backup_file(filename):
+    """Absolute path of an existing backup, or None."""
+    if not isinstance(filename, str) or not BACKUP_NAME_RE.match(filename):
+        return None
+    backup_path = current_app.config.get('BACKUP_PATH', '/backup')
+    path = os.path.join(backup_path, filename)
+    return path if os.path.isfile(path) and not os.path.islink(path) else None
+
+
+def _write_backup(backup_file):
+    zones_path = current_app.config.get('ZONES_PATH', '/etc/bind/zones')
+    named_conf = current_app.config.get('NAMED_CONF_LOCAL', '/etc/bind/named.conf.local')
+    with tarfile.open(backup_file, 'w:gz') as tar:
+        if os.path.exists(zones_path):
+            tar.add(zones_path, arcname='zones')
+        if os.path.exists(named_conf):
+            tar.add(named_conf, arcname='named.conf.local')
+    os.chmod(backup_file, 0o600)
+
 
 @backup_api.route('/settings', methods=['GET'])
 @token_required
+@operator_required
 def get_settings(current_user):
     """Get backup settings"""
     backup_path = current_app.config.get('BACKUP_PATH', '/backup')
@@ -60,7 +89,7 @@ def list_backups(current_user):
 
     if os.path.exists(backup_path):
         for filename in sorted(os.listdir(backup_path), reverse=True):
-            if filename.endswith('.tar.gz'):
+            if BACKUP_NAME_RE.match(filename):
                 filepath = os.path.join(backup_path, filename)
                 stat = os.stat(filepath)
                 backups.append({
@@ -82,8 +111,6 @@ def list_backups(current_user):
 def run_backup(current_user):
     """Execute backup now"""
     backup_path = current_app.config.get('BACKUP_PATH', '/backup')
-    zones_path = current_app.config.get('ZONES_PATH', '/etc/bind/zones')
-    named_conf = current_app.config.get('NAMED_CONF_LOCAL', '/etc/bind/named.conf.local')
 
     # Ensure backup directory exists
     os.makedirs(backup_path, exist_ok=True)
@@ -93,16 +120,10 @@ def run_backup(current_user):
     backup_file = os.path.join(backup_path, f'dns-backup-{timestamp}.tar.gz')
 
     try:
-        with tarfile.open(backup_file, 'w:gz') as tar:
-            # Backup zones
-            if os.path.exists(zones_path):
-                tar.add(zones_path, arcname='zones')
-
-            # Backup named.conf.local
-            if os.path.exists(named_conf):
-                tar.add(named_conf, arcname='named.conf.local')
-
+        _write_backup(backup_file)
         stat = os.stat(backup_file)
+
+        audit_log('backup_created', 'backup', os.path.basename(backup_file), user=current_user)
 
         return jsonify({
             'success': True,
@@ -116,50 +137,102 @@ def run_backup(current_user):
         })
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"Backup failed: {e}")
+        return jsonify({'error': 'Backup failed'}), 500
 
 
 @backup_api.route('/<filename>/restore', methods=['POST'])
 @token_required
 @admin_required
 def restore_backup(current_user, filename):
-    """Restore from a backup"""
+    """Restore zone files from a backup.
+
+    Only regular files named like a zone file, directly under zones/ in the
+    archive, are restored; each is checked with named-checkzone first. Members
+    are read one by one rather than extracted, so a crafted archive cannot
+    write outside the zones directory through "../" paths or symlinks. The
+    current state is snapshotted before anything is overwritten.
+    """
     backup_path = current_app.config.get('BACKUP_PATH', '/backup')
     zones_path = current_app.config.get('ZONES_PATH', '/etc/bind/zones')
+    named_conf = current_app.config.get('NAMED_CONF_LOCAL', '/etc/bind/named.conf.local')
 
-    backup_file = os.path.join(backup_path, filename)
-
-    if not os.path.exists(backup_file):
+    backup_file = _backup_file(filename)
+    if not backup_file:
         return jsonify({'error': 'Backup file not found'}), 404
 
+    from services.dns_service import DNSService
+    dns = DNSService()
+
+    restored, skipped = [], []
+
     try:
-        with tarfile.open(backup_file, 'r:gz') as tar:
-            import tempfile
-            import shutil
+        with named_conf_lock(named_conf):
+            snapshot = os.path.join(
+                backup_path,
+                'dns-backup-%s-pre-restore.tar.gz' % datetime.now().strftime('%Y%m%d_%H%M%S')
+            )
+            _write_backup(snapshot)
 
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tar.extractall(tmpdir)
+            with tarfile.open(backup_file, 'r:gz') as tar:
+                for member in tar:
+                    directory, _, basename = member.name.rpartition('/')
+                    if directory != 'zones' or not member.isreg():
+                        continue
+                    if not is_valid_zone_file(basename):
+                        skipped.append(basename)
+                        continue
 
-                # Copy zones back
-                extracted_zones = os.path.join(tmpdir, 'zones')
-                if os.path.exists(extracted_zones):
-                    for f in os.listdir(extracted_zones):
-                        src = os.path.join(extracted_zones, f)
-                        dst = os.path.join(zones_path, f)
-                        shutil.copy2(src, dst)
+                    content = tar.extractfile(member).read().decode('utf-8', errors='replace')
+                    zone_name = basename[len('db.'):]
+                    valid, message = dns.validate_zone(zone_name, content)
+                    if not valid:
+                        current_app.logger.warning(
+                            f"Restore: {basename} failed validation and was skipped: {message}"
+                        )
+                        skipped.append(basename)
+                        continue
 
-        # Reload BIND
-        from services.dns_service import DNSService
-        dns = DNSService()
-        dns.reload_all()
+                    fd, temp_path = tempfile.mkstemp(prefix='.restore-', dir=zones_path)
+                    with os.fdopen(fd, 'w') as handle:
+                        handle.write(content)
+                    os.chmod(temp_path, 0o644)
+                    os.replace(temp_path, os.path.join(zones_path, basename))
+                    restored.append(basename)
+
+        success, message = dns.reload_all()
+
+        audit_log(
+            'backup_restored',
+            'backup',
+            filename,
+            new_value={'restored': restored, 'skipped': skipped, 'snapshot': os.path.basename(snapshot)},
+            user=current_user
+        )
+
+        if not success:
+            current_app.logger.error(f"Reload after restore failed: {message}")
+            return jsonify({'error': 'Backup restored but BIND reload failed'}), 500
+
+        if not restored:
+            # Nothing in the archive passed validation: say so, rather than
+            # report a restore that did not happen.
+            return jsonify({
+                'error': 'No valid zone files found in the backup; nothing was restored',
+                'skipped': skipped,
+            }), 400
 
         return jsonify({
             'success': True,
-            'message': f'Backup {filename} restored successfully'
+            'message': f'Backup {filename} restored successfully',
+            'restored': restored,
+            'skipped': skipped,
+            'snapshot': os.path.basename(snapshot)
         })
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"Restore of {filename} failed: {e}")
+        return jsonify({'error': 'Restore failed'}), 500
 
 
 @backup_api.route('/<filename>/download', methods=['GET'])
@@ -167,11 +240,11 @@ def restore_backup(current_user, filename):
 @operator_required
 def download_backup(current_user, filename):
     """Download a backup file"""
-    backup_path = current_app.config.get('BACKUP_PATH', '/backup')
-    backup_file = os.path.join(backup_path, filename)
-
-    if not os.path.exists(backup_file):
+    backup_file = _backup_file(filename)
+    if not backup_file:
         return jsonify({'error': 'Backup file not found'}), 404
+
+    audit_log('backup_downloaded', 'backup', filename, user=current_user)
 
     return send_file(
         backup_file,
@@ -185,17 +258,17 @@ def download_backup(current_user, filename):
 @admin_required
 def delete_backup(current_user, filename):
     """Delete a backup file"""
-    backup_path = current_app.config.get('BACKUP_PATH', '/backup')
-    backup_file = os.path.join(backup_path, filename)
-
-    if not os.path.exists(backup_file):
+    backup_file = _backup_file(filename)
+    if not backup_file:
         return jsonify({'error': 'Backup file not found'}), 404
 
     try:
         os.remove(backup_file)
+        audit_log('backup_deleted', 'backup', filename, user=current_user)
         return jsonify({
             'success': True,
             'message': f'Backup {filename} deleted'
         })
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        current_app.logger.error(f"Deleting backup {filename} failed: {e}")
+        return jsonify({'error': 'Could not delete the backup'}), 500
