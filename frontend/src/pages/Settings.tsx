@@ -33,10 +33,6 @@ interface SecuritySettings {
 
 export default function Settings() {
   const { canSettings } = useAuth()
-  const queryClient = useQueryClient()
-  const [activeTab, setActiveTab] = useState<'dns' | 'security' | 'system'>('dns')
-  const [saved, setSaved] = useState(false)
-  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
 
   // Verificar permissão
   if (!canSettings) {
@@ -50,6 +46,18 @@ export default function Settings() {
       </div>
     )
   }
+
+  return <SettingsPage />
+}
+
+// Rendered only once the permission check above has passed, so every
+// hook in it runs on every render (rules of hooks).
+function SettingsPage() {
+  const queryClient = useQueryClient()
+  const [activeTab, setActiveTab] = useState<'dns' | 'security' | 'system'>('dns')
+  const [saved, setSaved] = useState(false)
+  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+
 
   const { data: settings, isLoading } = useQuery({
     queryKey: ['settings'],

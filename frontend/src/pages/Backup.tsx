@@ -21,12 +21,6 @@ import type { Backup as BackupType } from '@/types'
 
 export default function Backup() {
   const { canBackup } = useAuth()
-  const queryClient = useQueryClient()
-  const [restoring, setRestoring] = useState<string | null>(null)
-  const [error, setError] = useState('')
-  const [success, setSuccess] = useState('')
-  const [restoreConfirm, setRestoreConfirm] = useState<BackupType | null>(null)
-  const [deleteConfirm, setDeleteConfirm] = useState<BackupType | null>(null)
 
   // Check permission
   if (!canBackup) {
@@ -40,6 +34,20 @@ export default function Backup() {
       </div>
     )
   }
+
+  return <BackupPage />
+}
+
+// Rendered only once the permission check above has passed, so every
+// hook in it runs on every render (rules of hooks).
+function BackupPage() {
+  const queryClient = useQueryClient()
+  const [restoring, setRestoring] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  const [restoreConfirm, setRestoreConfirm] = useState<BackupType | null>(null)
+  const [deleteConfirm, setDeleteConfirm] = useState<BackupType | null>(null)
+
 
   const { data: backups, isLoading } = useQuery({
     queryKey: ['backups'],
@@ -260,15 +268,14 @@ export default function Backup() {
                       </td>
                       <td className="py-3 px-4">
                         <div className="flex items-center justify-end gap-1">
-                          <a
-                            href={backupAPI.download(backup.filename)}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8"
+                            onClick={() => backupAPI.download(backup.filename)}
                           >
-                            <Button variant="ghost" size="icon" className="h-8 w-8">
-                              <Download className="w-4 h-4" />
-                            </Button>
-                          </a>
+                            <Download className="w-4 h-4" />
+                          </Button>
                           <Button
                             variant="ghost"
                             size="icon"

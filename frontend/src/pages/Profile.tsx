@@ -128,8 +128,8 @@ export default function Profile() {
       return
     }
 
-    if (newPassword.length < 6) {
-      setPasswordError('New password must be at least 6 characters')
+    if (newPassword.length < 12) {
+      setPasswordError('New password must be at least 12 characters')
       return
     }
 
@@ -265,7 +265,7 @@ export default function Profile() {
           <CardHeader>
             <CardTitle className="text-lg">Change Password</CardTitle>
             <CardDescription>
-              Choose a strong password with at least 6 characters
+              Choose a strong password with at least 12 characters
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -314,7 +314,7 @@ export default function Profile() {
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     required
-                    minLength={6}
+                    minLength={12}
                   />
                   <button
                     type="button"

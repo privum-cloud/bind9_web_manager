@@ -57,7 +57,7 @@ export function RecordModal({ zoneName, record, onClose }: RecordModalProps) {
 
   const updateMutation = useMutation({
     mutationFn: (data: typeof formData) =>
-      zonesAPI.updateRecord(zoneName, record!.name, record!.type, data),
+      zonesAPI.updateRecord(zoneName, record!.name, record!.type, data, record!.value),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['zone', zoneName] })
       onClose()

@@ -212,6 +212,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = () => {
+    // Revoke the token server-side while it can still authenticate the call;
+    // clearing localStorage alone leaves a copied token valid until it expires.
+    if (localStorage.getItem('token')) {
+      authAPI.logout().catch(() => undefined)
+    }
+
     // Clear local auth
     localStorage.removeItem('token')
     localStorage.removeItem('user')

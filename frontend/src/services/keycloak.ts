@@ -116,9 +116,8 @@ export async function keycloakLogin(): Promise<void> {
       redirectUri: window.location.origin + '/login/callback',
       checkLoginIframe: false
     })
-  } catch (error) {
+  } catch {
     // If init fails with "already initialized", just do login
-    console.log('Keycloak init failed, trying direct login:', error)
     await keycloakInstance.login({
       redirectUri: window.location.origin + '/login/callback'
     })
