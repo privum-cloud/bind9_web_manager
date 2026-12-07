@@ -4,7 +4,12 @@ SQLAlchemy model for DNS slave server management
 """
 from datetime import datetime, timedelta
 from .database import db
+import hashlib
 import secrets
+
+
+def _hash_token(value):
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 class Slave(db.Model):
@@ -86,7 +91,12 @@ class Slave(db.Model):
 
 
 class SlaveToken(db.Model):
-    """Integration token for slave registration"""
+    """Integration token for slave registration.
+
+    Only the SHA-256 of the token is stored (in the `token` column, kept under
+    its old name because there are no migrations). The value itself exists in
+    `plaintext` on the object returned by generate() and nowhere else.
+    """
     __tablename__ = 'slave_tokens'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -96,16 +106,21 @@ class SlaveToken(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False)
     used = db.Column(db.Boolean, default=False)
     used_at = db.Column(db.DateTime, nullable=True)
+    # While the token is unused this holds the address it is pinned to (the
+    # first one that fetched the slave config with it); once used, the address
+    # of the slave it registered.
     used_by_ip = db.Column(db.String(45), nullable=True)
 
+    # Set by generate(); never persisted.
+    plaintext = None
+
     def __repr__(self):
-        return f'<SlaveToken {self.token[:8]}... expires={self.expires_at}>'
+        return f'<SlaveToken #{self.id} expires={self.expires_at}>'
 
     def to_dict(self):
-        """Convert to dictionary"""
+        """Convert to dictionary. The token value is not recoverable."""
         return {
             'id': self.id,
-            'token': self.token,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'expires_at': self.expires_at.isoformat() if self.expires_at else None,
             'used': self.used,
@@ -121,31 +136,78 @@ class SlaveToken(db.Model):
             return False
         return True
 
+    def bound_ip_matches(self, ip_address):
+        """True if the token is not pinned yet, or is pinned to this address."""
+        return not self.used_by_ip or self.used_by_ip == ip_address
+
+    def bind_to_ip(self, ip_address):
+        """Pin an unused token to the first address that presents it.
+
+        Returns False if it is already pinned to a different address. The
+        update is conditional so two addresses racing for the same token
+        cannot both win.
+        """
+        if not ip_address:
+            return False
+        if self.used_by_ip:
+            return self.used_by_ip == ip_address
+        rows = SlaveToken.query.filter(
+            SlaveToken.id == self.id,
+            SlaveToken.used == False,  # noqa: E712
+            SlaveToken.used_by_ip.is_(None),
+        ).update({'used_by_ip': ip_address}, synchronize_session=False)
+        db.session.commit()
+        db.session.refresh(self)
+        return rows == 1 or self.used_by_ip == ip_address
+
+    def consume(self, ip_address):
+        """Mark the token used, atomically. Returns False if it already was."""
+        rows = SlaveToken.query.filter(
+            SlaveToken.id == self.id,
+            SlaveToken.used == False,  # noqa: E712
+        ).update(
+            {'used': True, 'used_at': datetime.utcnow(), 'used_by_ip': ip_address},
+            synchronize_session=False,
+        )
+        db.session.commit()
+        db.session.refresh(self)
+        return rows == 1
+
     def mark_used(self, ip_address):
         """Mark token as used"""
-        self.used = True
-        self.used_at = datetime.utcnow()
-        self.used_by_ip = ip_address
-        db.session.commit()
+        return self.consume(ip_address)
 
     @classmethod
     def generate(cls, user_id, expiry_minutes=10):
-        """Generate a new integration token"""
-        token = secrets.token_urlsafe(32)
+        """Generate a new integration token.
+
+        The returned object carries the value in `.plaintext`; read it now, it
+        cannot be recovered later.
+        """
+        value = secrets.token_urlsafe(32)
         expires_at = datetime.utcnow() + timedelta(minutes=expiry_minutes)
 
         slave_token = cls(
-            token=token,
+            token=_hash_token(value),
             created_by=user_id,
             expires_at=expires_at
         )
         db.session.add(slave_token)
         db.session.commit()
+        slave_token.plaintext = value
         return slave_token
 
     @classmethod
     def get_by_token(cls, token):
-        """Get token by value"""
+        """Get token by its value."""
+        if not token or not isinstance(token, str):
+            return None
+        found = cls.query.filter_by(token=_hash_token(token)).first()
+        if found:
+            return found
+        # Tokens issued before hashing was introduced are stored as-is. They
+        # live for at most 24 hours, so this branch only matters right after
+        # an upgrade.
         return cls.query.filter_by(token=token).first()
 
     @classmethod
@@ -161,6 +223,6 @@ class SlaveToken(db.Model):
     def get_active(cls):
         """Get all active (unused, not expired) tokens"""
         return cls.query.filter(
-            cls.used == False,
+            cls.used == False,  # noqa: E712
             cls.expires_at > datetime.utcnow()
         ).all()

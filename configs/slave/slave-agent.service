@@ -5,6 +5,8 @@ Wants=network-online.target named.service
 
 [Service]
 Type=simple
+# Root, because it rewrites named.conf.local (root:bind) and drives rndc. What
+# it can touch is narrowed below instead.
 User=root
 WorkingDirectory=/opt/dns-manager/slave-agent
 ExecStart=/opt/dns-manager/venv/bin/python /opt/dns-manager/slave-agent/agent.py
@@ -12,6 +14,20 @@ Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
+
+# Hardening: the whole filesystem is read-only except BIND's config and zones.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# '-': a path that does not exist on this distribution is skipped instead
+# of failing the unit.
+ReadWritePaths=-/etc/bind -/var/lib/bind/zones
 
 [Install]
 WantedBy=multi-user.target
