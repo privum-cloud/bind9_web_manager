@@ -92,9 +92,10 @@ check('client-supplied XFF prefix does not escape the bucket', r.status_code == 
 check('other client not affected', login('nobody','x'*12, ip='203.0.113.10').status_code == 401)
 
 # lockout per account (different IPs)
-codes = [login('vw','wrong-password-xx', ip=f'203.0.113.{20+i}').status_code for i in range(6)]
-check('account locks after 5 failures', codes[:5] == [401]*5 and codes[5] == 429, codes)
-check('correct password refused while locked', login('vw','Viewer-pass-12345', ip='203.0.113.40').status_code == 429)
+codes = [login('vw','wrong-password-xx', ip='203.0.113.20').status_code for i in range(6)]
+check('account locks for that address after 5 failures', codes[:5] == [401]*5 and codes[5] == 429, codes)
+check('correct password refused from the locked address', login('vw','Viewer-pass-12345', ip='203.0.113.20').status_code == 429)
+check('same account still usable from another address', login('vw','Viewer-pass-12345', ip='203.0.113.40').status_code == 200)
 
 # TOTP replay
 import pyotp
@@ -119,10 +120,22 @@ check('other session dead after 2FA enable', c.get('/api/zones', headers=H(b)).s
 check('rotated session works', c.get('/api/zones', headers=H(a2)).status_code == 200)
 check('CORS not offered to a foreign origin', 'Access-Control-Allow-Origin' not in c.get('/api', headers={'Origin':'https://evil.example'}).headers)
 
+# a deleted account's tokens do not pass to a new account that gets its id
+r = c.post('/api/users', json={'username':'zz','email':'zz@example.com','password':'Zz-password-12345','role':'viewer'}, headers=H(new2))
+zid = r.json['user']['id']
+with app.app_context():
+    u = db.session.get(User, zid); u.must_change_password = False; db.session.commit()
+old_zz = login('zz','Zz-password-12345', ip='203.0.113.90').json['token']
+c.delete(f'/api/users/{zid}', headers=H(new2))
+time.sleep(1.1)
+r = c.post('/api/users', json={'username':'zz','email':'zz@example.com','password':'Zz-password-67890','role':'admin'}, headers=H(new2))
+check('recreated user reuses the id', r.status_code == 201 and r.json['user']['id'] == zid, (r.status_code, r.json.get('user', {}).get('id'), zid))
+check("old account's token rejected for the new account", c.get('/api/users', headers=H(old_zz)).status_code == 401)
+
 # slave endpoints
 check('/api/slaves/zones requires a slave', c.get('/api/slaves/zones', headers={'X-Forwarded-For':'203.0.113.60'}).status_code == 401)
 check('/api/slaves/config bad token', c.get('/api/slaves/config?token=bogus', headers={'X-Forwarded-For':'203.0.113.60'}).status_code == 401)
-adm = r1.json['token']
+adm = new2
 r = c.post('/api/slaves/tokens', json={}, headers=H(adm)); check('enrollment token created', r.status_code == 200 and len(r.json['token']['token']) > 30, r.status_code)
 et = r.json['token']['token']
 r = c.get('/api/slaves/tokens', headers=H(adm)); check('token list does not expose values', all('token' not in t for t in r.json['tokens']))
@@ -147,4 +160,12 @@ r = c.post('/api/zones/example.com/records', json={'name':'x','type':'A','value'
 r = c.put('/api/zones/example.com', json={'refresh':'3600 ; Refresh\n$INCLUDE /x\n; 1'}, headers=H(adm)); check('SOA injection rejected', r.status_code == 400, r.json)
 check('backup traversal name 404', c.get('/api/backup/..%2F..%2Fetc%2Fpasswd/download', headers=H(adm)).status_code == 404)
 check('backup odd name 404', c.delete('/api/backup/t.db', headers=H(adm)).status_code == 404)
+# seeding never brings back a deleted admin
+from models.database import seed_initial_data
+with app.app_context():
+    adm_user = User.query.filter_by(username='admin').first()
+    db.session.delete(adm_user); db.session.commit()
+    seed_initial_data()
+    check('seed does not recreate a deleted admin', User.query.filter_by(username='admin').first() is None)
+
 print('\nTOTAL', sum(R), '/', len(R)); sys.exit(0 if all(R) else 1)

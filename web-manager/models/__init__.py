@@ -7,7 +7,7 @@ from .user import User
 from .audit import AuditLog, audit_log
 from .settings import Settings, ZoneVersion
 from .slave import Slave, SlaveToken
-from .security import UserSecurity, RevokedToken
+from .security import UserSecurity, RevokedToken, LoginThrottle
 
 __all__ = [
     'db',
@@ -22,5 +22,6 @@ __all__ = [
     'Slave',
     'SlaveToken',
     'UserSecurity',
+    'LoginThrottle',
     'RevokedToken'
 ]

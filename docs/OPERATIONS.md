@@ -113,14 +113,14 @@ sudo /opt/dns-manager/venv/bin/python3 -c "
 import sys
 sys.path.insert(0, '/opt/dns-manager')
 from app import app
-from models import User, UserSecurity, db
+from models import User, UserSecurity, LoginThrottle, db
 with app.app_context():
     user = User.get_by_username('admin')
     user.set_password('NEW_PASSWORD')
     db.session.commit()
     # Sign out every session of the old password and clear any lockout.
     UserSecurity.revoke_all_tokens(user.id)
-    UserSecurity.for_user(user.id).register_success()
+    LoginThrottle.clear(user.id)
     print('Password reset for admin')
 "
 ```
@@ -134,10 +134,10 @@ sudo /opt/dns-manager/venv/bin/python3 -c "
 import sys
 sys.path.insert(0, '/opt/dns-manager')
 from app import app
-from models import User, UserSecurity
+from models import User, LoginThrottle
 with app.app_context():
     user = User.get_by_username('USERNAME')
-    UserSecurity.for_user(user.id).register_success()
+    LoginThrottle.clear(user.id)
     print('Unlocked', user.username)
 "
 ```

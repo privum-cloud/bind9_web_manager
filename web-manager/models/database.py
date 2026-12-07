@@ -72,7 +72,9 @@ def seed_initial_data():
 
     # Create admin user if not exists (with race condition protection)
     try:
-        if not User.query.filter_by(username='admin').first():
+        # Only on an empty database. Seeding whenever "admin" is missing would
+        # recreate a deliberately deleted break-glass account on every start.
+        if User.query.count() == 0:
             admin = User(
                 username='admin',
                 email='admin@localhost',

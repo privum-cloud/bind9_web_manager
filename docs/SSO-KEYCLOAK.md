@@ -84,6 +84,17 @@ match. To map a nested group, use its full path as the key (`{"/infra/dns-admin"
 With *Full group path* off, Keycloak sends bare names and any group called `dns-admin`, at any
 depth, grants the admin role: only use that if nobody else can create groups in the realm.
 
+**Upgrading from a version before the security hardening:**
+
+- The access token must be issued to this client: Keycloak's default `azp` claim is enough,
+  or add an *Audience* mapper for the client. Tokens issued to other clients of the realm
+  are refused.
+- `KEYCLOAK_VERIFY_SSL` now defaults to `true`. With a self-signed certificate, install the
+  CA on the server (preferred) or set `KEYCLOAK_VERIFY_SSL=false` for a lab.
+- The nginx Content-Security-Policy allows the browser to reach Keycloak over `https:` only.
+  A Keycloak served over plain HTTP needs its origin added to `connect-src` in
+  `configs/nginx/dns-manager.conf`, which also sends passwords in clear: prefer HTTPS.
+
 An existing local account is linked to an SSO identity by e-mail only when Keycloak marks the
 address as verified, the account is not yet linked, and it is not an administrator.
 

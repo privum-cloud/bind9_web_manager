@@ -176,6 +176,14 @@ class DNSService:
         """Reload all zones"""
         return self._run_rndc('reload')
 
+    @staticmethod
+    def declared_master_zones(content: str) -> List[Tuple[str, str]]:
+        """(zone name, file) of every master zone declared in a named.conf.local text."""
+        # Remove single-line comments before parsing
+        content_no_comments = re.sub(r'//.*$', '', content, flags=re.MULTILINE)
+        zone_pattern = r'zone\s+"([^"]+)"\s*\{[^}]*?type\s+master[^}]*?file\s+"([^"]+)"'
+        return re.findall(zone_pattern, content_no_comments, re.DOTALL | re.IGNORECASE)
+
     def get_zones(self) -> Dict[str, dict]:
         """Get all zones from named.conf.local"""
         zones = {}
@@ -184,14 +192,7 @@ class DNSService:
                 with open(self.named_conf_local, 'r') as f:
                     content = f.read()
 
-                # Remove single-line comments before parsing
-                content_no_comments = re.sub(r'//.*$', '', content, flags=re.MULTILINE)
-
-                # Parse zones using regex
-                zone_pattern = r'zone\s+"([^"]+)"\s*\{[^}]*?type\s+master[^}]*?file\s+"([^"]+)"'
-                matches = re.findall(zone_pattern, content_no_comments, re.DOTALL | re.IGNORECASE)
-
-                for zone_name, zone_file in matches:
+                for zone_name, zone_file in self.declared_master_zones(content):
                     # Get the filename from the path
                     if zone_file.startswith('/'):
                         file_path = zone_file
@@ -355,8 +356,16 @@ class DNSService:
         return f"{name:<16} {ttl}  IN  {record_type:<6} {value}"
 
     @staticmethod
-    def _same_rdata(left: str, right: str) -> bool:
-        return ' '.join(left.split()).lower() == ' '.join(right.split()).lower()
+    def _same_rdata(left: str, right: str, record_type: str = '') -> bool:
+        """Whether two record data strings are the same data.
+
+        Domain names compare case-insensitively; text (TXT, CAA) does not: two
+        verification tokens that differ only in case are different records.
+        """
+        left, right = ' '.join(left.split()), ' '.join(right.split())
+        if record_type.upper() in ('TXT', 'CAA'):
+            return left == right
+        return left.lower() == right.lower()
 
     @staticmethod
     def _parse_record_line(line: str):
@@ -422,7 +431,7 @@ class DNSService:
                 owner, rtype, rdata = parsed
                 if (owner.lower() == hostname.lower()
                         and rtype.upper() == record_type
-                        and (not value or self._same_rdata(rdata, value))):
+                        and (not value or self._same_rdata(rdata, value, rtype))):
                     removed = True
                     continue  # Skip this line (delete)
 
@@ -470,14 +479,27 @@ class DNSService:
         zone_file = f"db.{zone_name}"
         zone_path = os.path.join(self.zones_path, zone_file)
 
+        # A file without a declaration (left by a restore or a manual edit) is
+        # moved aside rather than overwritten or allowed to block the zone.
+        orphan = None
         if os.path.exists(zone_path):
-            return False, f"A zone file for {zone_name} already exists"
+            orphan = os.path.join(
+                self.zones_path,
+                '.orphan-%s-%s' % (zone_file, datetime.now().strftime('%Y%m%d%H%M%S')),
+            )
+            os.replace(zone_path, orphan)
+            current_app.logger.warning(f"Moved undeclared {zone_path} aside to {orphan}")
+
+        def put_orphan_back():
+            if orphan and os.path.exists(orphan) and not os.path.exists(zone_path):
+                os.replace(orphan, zone_path)
 
         try:
             with open(self.named_conf_local, 'r') as f:
                 previous_config = f.read()
         except OSError as e:
             current_app.logger.error(f"Cannot read {self.named_conf_local}: {e}")
+            put_orphan_back()
             return False, "Could not read the BIND configuration"
 
         zone_config = f'''
@@ -500,6 +522,7 @@ zone "{zone_name}" {{
             if not ok:
                 current_app.logger.error(f"named-checkconf rejected zone {zone_name}: {msg}")
                 os.remove(zone_path)
+                put_orphan_back()
                 return False, "BIND rejected the configuration for this zone"
 
             success, msg = self.reload_all()
@@ -510,6 +533,7 @@ zone "{zone_name}" {{
                 with open(self.named_conf_local, 'w') as f:
                     f.write(previous_config)
                 os.remove(zone_path)
+                put_orphan_back()
                 self.reload_all()
                 return False, "BIND could not load the new zone; nothing was changed"
 
@@ -519,6 +543,7 @@ zone "{zone_name}" {{
             current_app.logger.error(f"Error creating zone {zone_name}: {e}")
             if os.path.exists(zone_path):
                 os.remove(zone_path)
+            put_orphan_back()
             return False, "Could not create the zone"
 
     @_serialized
@@ -843,7 +868,7 @@ ns1             IN  {address_type:<7} {nameserver_ip}
                 candidates.append((index, rdata))
 
         if isinstance(old_value, str) and old_value.strip():
-            candidates = [c for c in candidates if self._same_rdata(c[1], old_value)]
+            candidates = [c for c in candidates if self._same_rdata(c[1], old_value, old_type)]
 
         if not candidates:
             return False, "Record not found"

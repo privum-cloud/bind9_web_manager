@@ -24,9 +24,13 @@ from typing import Optional, Tuple
 log = logging.getLogger(__name__)
 
 # One DNS label: letters, digits, hyphen and underscore (underscore is needed for
-# service labels such as _dmarc and for RFC 2317 style delegations), not
-# starting or ending with a hyphen.
+# service labels such as _dmarc), not starting or ending with a hyphen.
 _LABEL = r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+# Labels inside a zone (record owners and targets) may also contain "/", for
+# RFC 2317 classless reverse delegation ("0/26", "1.0/26"). Zone names may
+# not: the zone name is part of the zone file's name. Use the RFC 2317 "-"
+# form ("0-26.2.0.192.in-addr.arpa") for the delegated zone itself.
+_RECORD_LABEL = r'[A-Za-z0-9_](?:[A-Za-z0-9_/-]{0,61}[A-Za-z0-9_])?'
 
 ZONE_NAME_RE = re.compile(rf'^(?:{_LABEL}\.)*{_LABEL}\Z')
 ZONE_FILE_RE = re.compile(r'^db\.[A-Za-z0-9_][A-Za-z0-9._-]*\Z')
@@ -214,13 +218,19 @@ MAX_TTL = 2147483647
 
 # Owner name of a record: "@", a bare "*", or a relative/absolute name whose
 # leftmost label may be a wildcard.
-_RECORD_NAME_RE = re.compile(rf'^(?:@|\*|(?:\*\.)?(?:{_LABEL}\.)*{_LABEL}\.?)\Z')
+_RECORD_NAME_RE = re.compile(
+    rf'^(?:@|\*|(?:\*\.)?(?:{_RECORD_LABEL}\.)*{_RECORD_LABEL}\.?)\Z'
+)
+_TARGET_NAME_RE = re.compile(rf'^(?:{_RECORD_LABEL}\.)*{_RECORD_LABEL}\.?\Z')
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
 _EMAIL_RE = re.compile(
-    rf'^(?P<local>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)@(?P<domain>(?:{_LABEL}\.)*{_LABEL})\.?\Z'
+    rf'^(?P<local>[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*)@(?P<domain>(?:{_LABEL}\.)*{_LABEL})\.?\Z'
 )
 _QUOTED_STRINGS_RE = re.compile(r'^"(?:[^"\\]|\\.)*"(?:\s+"(?:[^"\\]|\\.)*")*\Z')
-_CAA_RE = re.compile(r'^(\d{1,3})\s+([A-Za-z0-9]{1,15})\s+"([^"\\]*)"\Z')
+# flag tag value; the value quoted, or a single bare token as BIND also accepts
+_CAA_RE = re.compile(
+    r'^(\d{1,3})\s+([A-Za-z0-9]{1,15})\s+(?:"([^"\\]*)"|([^\s"\\;()]+))\Z'
+)
 
 
 def normalize_zone_name(name) -> str:
@@ -279,7 +289,7 @@ def _target_name(value: str, field: str) -> str:
     value = value.strip()
     if value == '@':
         return value
-    if not is_valid_hostname(value):
+    if len(value) > MAX_NAME_LENGTH + 1 or not _TARGET_NAME_RE.match(value):
         raise ValidationError(f'{field} must be a host name')
     return value
 
@@ -302,12 +312,21 @@ def _txt_rdata(value: str) -> str:
                     'Each quoted TXT string is limited to 255 bytes'
                 )
         return value
-    raw = value.encode()
-    if len(raw) > 4000:
+    if len(value.encode()) > 4000:
         raise ValidationError('TXT value is too long')
+    # Character-strings hold at most 255 bytes. Split between characters, never
+    # inside a multi-byte one.
+    pieces, current, size = [], [], 0
+    for char in value:
+        width = len(char.encode())
+        if size + width > 255:
+            pieces.append(''.join(current))
+            current, size = [], 0
+        current.append(char)
+        size += width
+    pieces.append(''.join(current))
     chunks = []
-    for start in range(0, len(raw), 255):
-        piece = raw[start:start + 255].decode('utf-8', errors='ignore')
+    for piece in pieces:
         piece = piece.replace('\\', '\\\\').replace('"', '\\"')
         chunks.append(f'"{piece}"')
     return ' '.join(chunks)
@@ -354,6 +373,9 @@ def normalize_record_value(record_type: str, value, priority=None) -> str:
         else:
             raise ValidationError('MX record value must be a mail server host name')
         preference = to_int(preference, 'MX priority', 0, 65535)
+        if host.strip() == '.':
+            # Null MX (RFC 7505): the domain accepts no mail.
+            return f'{preference} .'
         return f'{preference} {_target_name(host, "MX record value")}'
 
     if record_type == 'SRV':
@@ -375,7 +397,8 @@ def normalize_record_value(record_type: str, value, priority=None) -> str:
         if not match:
             raise ValidationError('CAA record value must be: flag tag "value"')
         flag = to_int(match.group(1), 'CAA flag', 0, 255)
-        return f'{flag} {match.group(2)} "{match.group(3)}"'
+        tag_value = match.group(3) if match.group(3) is not None else match.group(4)
+        return f'{flag} {match.group(2)} "{tag_value}"'
 
     if record_type == 'TXT':
         return _txt_rdata(value)

@@ -21,8 +21,6 @@ class UserSecurity(db.Model):
     # Bumped whenever every token issued so far must stop working: password
     # change or reset, role change, deactivation, logout-everywhere.
     token_epoch = db.Column(db.Integer, nullable=False, default=0)
-    failed_logins = db.Column(db.Integer, nullable=False, default=0)
-    locked_until = db.Column(db.DateTime, nullable=True)
     # Last TOTP time step that was accepted; a code is good for one login.
     totp_last_step = db.Column(db.BigInteger, nullable=True)
 
@@ -30,7 +28,7 @@ class UserSecurity(db.Model):
     def for_user(cls, user_id):
         row = db.session.get(cls, user_id)
         if row is None:
-            row = cls(user_id=user_id, token_epoch=0, failed_logins=0)
+            row = cls(user_id=user_id, token_epoch=0)
             db.session.add(row)
             try:
                 db.session.commit()
@@ -52,24 +50,63 @@ class UserSecurity(db.Model):
         row.token_epoch = (row.token_epoch or 0) + 1
         db.session.commit()
 
+
+
+class LoginThrottle(db.Model):
+    """Failed password / second-factor attempts for one account from one address.
+
+    Locking per (account, address) rather than per account: a per-account lock
+    lets anyone who knows a user name keep that user -- typically the
+    break-glass "admin" -- locked out indefinitely. An attacker spreading
+    guesses over many addresses is still slowed by each address's own lock and
+    by the per-address rate limit.
+    """
+    __tablename__ = 'login_throttle'
+
+    user_id = db.Column(
+        db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), primary_key=True
+    )
+    address = db.Column(db.String(45), primary_key=True)
+    failed = db.Column(db.Integer, nullable=False, default=0)
+    locked_until = db.Column(db.DateTime, nullable=True)
+
+    @classmethod
+    def for_attempt(cls, user_id, address):
+        address = (address or 'unknown')[:45]
+        row = db.session.get(cls, (user_id, address))
+        if row is None:
+            row = cls(user_id=user_id, address=address, failed=0)
+            db.session.add(row)
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                row = db.session.get(cls, (user_id, address))
+        return row
+
+    @classmethod
+    def clear(cls, user_id):
+        """Lift every lock on this account (operator action)."""
+        cls.query.filter_by(user_id=user_id).delete()
+        db.session.commit()
+
     def is_locked(self):
         return self.locked_until is not None and self.locked_until > datetime.utcnow()
 
     def register_failure(self, max_attempts, lockout_minutes):
-        """Count a failed login; lock the account once the limit is reached.
-        A limit of 0 disables lockout."""
-        self.failed_logins = (self.failed_logins or 0) + 1
+        """Count a failure; lock once the limit is reached. 0 disables locking."""
+        self.failed = (self.failed or 0) + 1
         locked = False
-        if max_attempts and self.failed_logins >= max_attempts:
+        if max_attempts and self.failed >= max_attempts:
             self.locked_until = datetime.utcnow() + timedelta(minutes=lockout_minutes)
-            self.failed_logins = 0
+            self.failed = 0
             locked = True
         db.session.commit()
         return locked
 
     def register_success(self):
-        if self.failed_logins or self.locked_until:
-            self.failed_logins = 0
+        if self.failed or self.locked_until:
+            self.failed = 0
             self.locked_until = None
             db.session.commit()
 

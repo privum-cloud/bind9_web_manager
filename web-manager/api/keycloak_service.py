@@ -61,17 +61,27 @@ class KeycloakService:
             realm = current_app.config['KEYCLOAK_REALM']
             issuer = f"{server_url}/realms/{realm}"
 
-            # RS256 only, whatever the header says. "aud" is required, not
-            # just checked when present: a token minted for another client of
-            # the same realm must not be accepted here.
-            return jwt.decode(
+            # RS256 only, whatever the header says.
+            payload = jwt.decode(
                 token,
                 public_key,
                 algorithms=['RS256'],
-                audience=current_app.config['KEYCLOAK_CLIENT_ID'],
                 issuer=issuer,
-                options={'require': ['exp', 'iat', 'sub', 'aud', 'iss']},
+                options={'require': ['exp', 'iat', 'sub', 'iss'], 'verify_aud': False},
             )
+
+            # The token must have been issued to this client: either it names
+            # the client in "aud" (Keycloak's audience mapper), or the client
+            # is its authorised party ("azp", which Keycloak always sets on
+            # access tokens). A token minted for another client of the same
+            # realm has neither.
+            client_id = current_app.config['KEYCLOAK_CLIENT_ID']
+            audience = payload.get('aud')
+            audiences = audience if isinstance(audience, list) else [audience]
+            if client_id not in audiences and payload.get('azp') != client_id:
+                raise jwt.InvalidAudienceError('Token was not issued to this client')
+
+            return payload
         except jwt.PyJWTError as e:
             raise ValueError(f"Invalid Keycloak token: {str(e)}")
 

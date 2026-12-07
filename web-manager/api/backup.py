@@ -4,7 +4,8 @@ Backup API - Backup management endpoints
 from flask import Blueprint, request, jsonify, current_app, send_file
 from api.auth import token_required, admin_required, operator_required
 from models import audit_log
-from services.validation import is_valid_zone_file, named_conf_lock
+from services.slave_notifier import notify_zone_added
+from services.validation import is_valid_zone_file, is_valid_zone_name, named_conf_lock
 import os
 import re
 import tarfile
@@ -15,6 +16,9 @@ backup_api = Blueprint('backup_api', __name__, url_prefix='/api/backup')
 
 # Only files this API created are listed, served, restored or deleted. The name
 # arrives in the URL and is joined onto the backup directory.
+# Zone files are text; anything bigger in an archive is not one of ours.
+MAX_RESTORE_MEMBER_BYTES = 16 * 1024 * 1024
+
 BACKUP_NAME_RE = re.compile(r'^dns-backup-\d{8}_\d{6}(?:-pre-restore)?\.tar\.gz\Z')
 
 
@@ -164,7 +168,7 @@ def restore_backup(current_user, filename):
     from services.dns_service import DNSService
     dns = DNSService()
 
-    restored, skipped = [], []
+    restored, skipped, redeclared = [], [], []
 
     try:
         with named_conf_lock(named_conf):
@@ -174,31 +178,60 @@ def restore_backup(current_user, filename):
             )
             _write_backup(snapshot)
 
+            zone_files, archived_conf = [], ''
             with tarfile.open(backup_file, 'r:gz') as tar:
                 for member in tar:
+                    if not member.isreg() or member.size > MAX_RESTORE_MEMBER_BYTES:
+                        continue
+                    if member.name == 'named.conf.local':
+                        archived_conf = tar.extractfile(member).read().decode('utf-8', errors='replace')
+                        continue
                     directory, _, basename = member.name.rpartition('/')
-                    if directory != 'zones' or not member.isreg():
+                    if directory != 'zones':
                         continue
                     if not is_valid_zone_file(basename):
                         skipped.append(basename)
                         continue
-
                     content = tar.extractfile(member).read().decode('utf-8', errors='replace')
-                    zone_name = basename[len('db.'):]
-                    valid, message = dns.validate_zone(zone_name, content)
-                    if not valid:
-                        current_app.logger.warning(
-                            f"Restore: {basename} failed validation and was skipped: {message}"
-                        )
-                        skipped.append(basename)
-                        continue
+                    zone_files.append((basename, content))
 
+            declared_now = {name.lower() for name in dns.get_zones()}
+            declared_in_backup = {
+                name.lower() for name, _ in DNSService.declared_master_zones(archived_conf)
+            }
+
+            for basename, content in zone_files:
+                zone_name = basename[len('db.'):]
+                valid, message = dns.validate_zone(zone_name, content)
+                if not valid:
+                    current_app.logger.warning(
+                        f"Restore: {basename} failed validation and was skipped: {message}"
+                    )
+                    skipped.append(basename)
+                    continue
+
+                if zone_name.lower() in declared_now:
                     fd, temp_path = tempfile.mkstemp(prefix='.restore-', dir=zones_path)
                     with os.fdopen(fd, 'w') as handle:
                         handle.write(content)
                     os.chmod(temp_path, 0o644)
                     os.replace(temp_path, os.path.join(zones_path, basename))
                     restored.append(basename)
+                elif zone_name.lower() in declared_in_backup and is_valid_zone_name(zone_name):
+                    # A zone deleted since the backup: declare it again, so the
+                    # restore brings it back instead of leaving a file BIND
+                    # never reads.
+                    ok, message = dns._install_zone(zone_name, content)
+                    if ok:
+                        restored.append(basename)
+                        redeclared.append(zone_name)
+                    else:
+                        current_app.logger.warning(f"Restore: could not re-declare {zone_name}: {message}")
+                        skipped.append(basename)
+                else:
+                    # Not a zone of this server (a stray copy in the zones
+                    # directory, for instance): nothing to restore it into.
+                    skipped.append(basename)
 
         success, message = dns.reload_all()
 
@@ -206,7 +239,8 @@ def restore_backup(current_user, filename):
             'backup_restored',
             'backup',
             filename,
-            new_value={'restored': restored, 'skipped': skipped, 'snapshot': os.path.basename(snapshot)},
+            new_value={'restored': restored, 'redeclared': redeclared, 'skipped': skipped,
+                       'snapshot': os.path.basename(snapshot)},
             user=current_user
         )
 
@@ -222,10 +256,14 @@ def restore_backup(current_user, filename):
                 'skipped': skipped,
             }), 400
 
+        for zone_name in redeclared:
+            notify_zone_added(zone_name)
+
         return jsonify({
             'success': True,
             'message': f'Backup {filename} restored successfully',
             'restored': restored,
+            'redeclared': redeclared,
             'skipped': skipped,
             'snapshot': os.path.basename(snapshot)
         })

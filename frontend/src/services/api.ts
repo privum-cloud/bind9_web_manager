@@ -81,7 +81,10 @@ export const authAPI = {
 
   refresh: () => api.post('/auth/refresh').then(storeNewToken),
 
-  logout: () => api.post('/auth/logout'),
+  // The token is passed in, not read by the interceptor: the caller clears
+  // localStorage right away, before an async interceptor would run.
+  logout: (token: string) =>
+    api.post('/auth/logout', null, { headers: { Authorization: `Bearer ${token}` } }),
 
   changePassword: (current_password: string, new_password: string) =>
     api.post('/auth/change-password', { current_password, new_password }).then(storeNewToken),

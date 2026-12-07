@@ -571,11 +571,16 @@ create_admin_user() {
 
     cd "${INSTALL_DIR}"
     # Run as dns-manager user to ensure database is created with correct ownership.
-    # The password goes in through the environment of this one process, not
-    # through its arguments. A re-run never resets the password of an admin
-    # that is already in use: only an account nobody has logged in to yet (the
-    # one the API seeds on first start) is given a new one.
-    ADMIN_RESULT=$(sudo -u ${SERVICE_USER} env ADMIN_PASSWORD="${ADMIN_PASSWORD}" \
+    # The password is handed over in a 0600 file owned by the service user:
+    # on a command line (sudo ... env VAR=value) it would be readable by every
+    # local user in /proc while Python runs. A re-run never resets the
+    # password of an admin that is already in use: only an account nobody has
+    # logged in to yet (the one the API seeds on first start) is given a new one.
+    ADMIN_PASSWORD_FILE=$(mktemp)
+    chown "${SERVICE_USER}" "$ADMIN_PASSWORD_FILE"
+    chmod 600 "$ADMIN_PASSWORD_FILE"
+    printf '%s' "${ADMIN_PASSWORD}" > "$ADMIN_PASSWORD_FILE"
+    ADMIN_RESULT=$(sudo -u ${SERVICE_USER} env ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE}" \
         "${INSTALL_DIR}/venv/bin/python" << EOF
 import os
 import sys
@@ -583,7 +588,8 @@ sys.path.insert(0, '${INSTALL_DIR}')
 from app import app
 from models import db, User
 
-password = os.environ['ADMIN_PASSWORD']
+with open(os.environ['ADMIN_PASSWORD_FILE']) as handle:
+    password = handle.read()
 
 with app.app_context():
     existing = User.query.filter_by(username='admin').first()
@@ -609,7 +615,10 @@ with app.app_context():
 EOF
 )
 
+    rm -f "$ADMIN_PASSWORD_FILE"
+
     if [ "$(echo "$ADMIN_RESULT" | tail -n1)" == "set" ]; then
+        ADMIN_PASSWORD_SET="yes"
         install -m 600 -o root -g root /dev/null "${INSTALL_DIR}/admin-password.txt"
         echo "${ADMIN_PASSWORD}" > "${INSTALL_DIR}/admin-password.txt"
         log_success "Admin user created"
@@ -766,7 +775,11 @@ EOF
 
 print_master_summary() {
     SERVER_IP=$(hostname -I | awk '{print $1}')
-    ADMIN_PASS=$(cat "${INSTALL_DIR}/admin-password.txt" 2>/dev/null || echo "See ${INSTALL_DIR}/admin-password.txt")
+    if [ "${ADMIN_PASSWORD_SET:-no}" == "yes" ]; then
+        ADMIN_PASS=$(cat "${INSTALL_DIR}/admin-password.txt" 2>/dev/null || echo "See ${INSTALL_DIR}/admin-password.txt")
+    else
+        ADMIN_PASS="(unchanged: the existing admin account was kept)"
+    fi
     SLAVE_TOKEN=$(cat "${INSTALL_DIR}/slave-token.txt" 2>/dev/null || echo "<generate in web interface>")
 
     echo ""
@@ -782,8 +795,10 @@ print_master_summary() {
     echo "  Username: admin"
     echo "  Password: ${ADMIN_PASS}"
     echo ""
-    echo -e "${YELLOW}  ⚠ You will be asked to change it at first login.${NC}"
-    echo -e "${YELLOW}  ⚠ Delete ${INSTALL_DIR}/admin-password.txt after noting the password!${NC}"
+    if [ "${ADMIN_PASSWORD_SET:-no}" == "yes" ]; then
+        echo -e "${YELLOW}  ⚠ You will be asked to change it at first login.${NC}"
+        echo -e "${YELLOW}  ⚠ Delete ${INSTALL_DIR}/admin-password.txt after noting the password!${NC}"
+    fi
     echo ""
     echo -e "${YELLOW}  ⚠ This install serves plain HTTP: passwords and session tokens cross${NC}"
     echo -e "${YELLOW}    the network unencrypted. Before exposing it beyond a trusted LAN,${NC}"
@@ -1014,8 +1029,10 @@ register_slave() {
     SLAVE_IP=$(hostname -I | awk '{print $1}')
     SLAVE_HOSTNAME=$(hostname -f 2>/dev/null || hostname)
 
-    REGISTER_BODY=$(jq -n --arg ip "$SLAVE_IP" --arg host "$SLAVE_HOSTNAME" \
-        '{ip_address: $ip, hostname: $host}')
+    # No ip_address: the master records the address this request comes from,
+    # which is the one zone transfers will come from too. `hostname -I` lists
+    # docker bridges and IPv6 addresses in no useful order.
+    REGISTER_BODY=$(jq -n --arg host "$SLAVE_HOSTNAME" '{hostname: $host}')
 
     REGISTER_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
         "http://${MASTER_IP}/api/slaves/register" \

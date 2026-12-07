@@ -91,11 +91,12 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    - A password set by an administrator must be changed at next login
 
 4. **Account lockout**
-   - After `max_login_attempts` failures (default 5) an account is locked for
-     `lockout_duration` minutes (default 15). Wrong 2FA codes and wrong current passwords
-     on password change count too. Setting `max_login_attempts` to 0 disables lockout
-   - Lockout is per account, so anyone can lock an account by guessing at it. Keep a second
-     administrator, and see "Unlock an account" in `docs/OPERATIONS.md`
+   - After `max_login_attempts` failures (default 5) from one address, that address is locked
+     out of that account for `lockout_duration` minutes (default 15). Wrong 2FA codes and
+     wrong current passwords count too. Setting `max_login_attempts` to 0 disables lockout
+   - The lock is per (account, address), so nobody can lock another person - or the
+     break-glass `admin` - out by guessing from their own machine. See "Unlock an account" in
+     `docs/OPERATIONS.md`
 
 ### API Security
 

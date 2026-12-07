@@ -5,11 +5,12 @@ Supports both local authentication and Keycloak SSO
 from flask import Blueprint, request, jsonify, current_app, g
 from functools import wraps
 import bcrypt
+import calendar
 import jwt
 import datetime
 import secrets
 
-from models import User, UserSecurity, RevokedToken, Settings, audit_log
+from models import User, UserSecurity, RevokedToken, LoginThrottle, Settings, audit_log
 
 auth_api = Blueprint('auth_api', __name__, url_prefix='/api/auth')
 
@@ -76,7 +77,7 @@ def decode_local_token(token):
         token,
         current_app.config['SECRET_KEY'],
         algorithms=['HS256'],
-        options={'require': ['exp', 'jti', 'user_id']},
+        options={'require': ['exp', 'iat', 'jti', 'user_id']},
     )
 
 
@@ -89,6 +90,11 @@ def validate_local_token(token):
     user = User.get_by_id(data['user_id'])
     if not user or user.username != data.get('username'):
         return None
+
+    # SQLite hands a deleted account's id to the next account created; a token
+    # older than the account it names belongs to the previous holder.
+    if user.created_at and data.get('iat', 0) < calendar.timegm(user.created_at.utctimetuple()):
+        raise jwt.InvalidTokenError('Token predates this account')
 
     if RevokedToken.is_revoked(data['jti']):
         raise jwt.InvalidTokenError('Token has been revoked')
@@ -324,7 +330,7 @@ def login():
         bcrypt.checkpw(password.encode('utf-8')[:72], _DUMMY_HASH.encode())
         return _login_failed(username, 'user_not_found')
 
-    state = UserSecurity.for_user(user.id)
+    state = LoginThrottle.for_attempt(user.id, request.remote_addr)
 
     if state.is_locked():
         audit_log('login_failed', 'auth', username, new_value={'reason': 'account_locked'})
@@ -426,7 +432,7 @@ def change_password(current_user):
     if policy_error:
         return jsonify({'error': policy_error}), 400
 
-    state = UserSecurity.for_user(current_user.id)
+    state = LoginThrottle.for_attempt(current_user.id, request.remote_addr)
     if state.is_locked():
         return jsonify({'error': 'Account temporarily locked. Try again later.'}), 429
 
@@ -556,7 +562,7 @@ def disable_2fa(current_user):
         return jsonify({'error': 'Password confirmation required'}), 400
 
     if not isinstance(data.get('password'), str) or not current_user.check_password(data['password']):
-        UserSecurity.for_user(current_user.id).register_failure(
+        LoginThrottle.for_attempt(current_user.id, request.remote_addr).register_failure(
             _setting_int('max_login_attempts', 5),
             _setting_int('lockout_duration', 15),
         )

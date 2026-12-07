@@ -127,10 +127,50 @@ for rec in recs3:
 left = c.get(f'/api/zones/{Z}/records', headers=H).json
 left = left.get('records', left) if isinstance(left, dict) else left
 check('all but NS glue deleted, zone still served', [x['name'] for x in left] == ['ns1'] and len(dig(Z,'SOA')) == 1, left)
+# ---- record data that BIND accepts and the validation must too
+for body, owner, rtype, expect in [
+    ({'name':'nomail','type':'MX','value':'.','priority':0}, 'nomail', 'MX', ['0 .']),
+    ({'name':'@','type':'CAA','value':'0 issue letsencrypt.org'}, Z, 'CAA', ['0 issue "letsencrypt.org"']),
+    ({'name':'1.0/26','type':'PTR','value':'host.example.net.'}, '1.0/26', 'PTR', ['host.example.net.']),
+    ({'name':'1','type':'CNAME','value':'1.0/26'}, '1', 'CNAME', ['1.0/26.'+Z+'.']),
+    ({'name':'case','type':'TXT','value':'Token-ABC'}, 'case', 'TXT', None),
+    ({'name':'case','type':'TXT','value':'token-abc'}, 'case', 'TXT', None),
+    ({'name':'utf','type':'TXT','value':'é'*200}, 'utf', 'TXT', None),
+    ({'name':'mx2','type':'MX','value':'mail.example.net.','priority':10}, 'mx2', 'MX', ['10 mail.example.net.']),
+]:
+    r = add(body)
+    fq = owner if owner == Z else owner + '.' + Z
+    got = dig(fq, rtype)
+    check(f"accepts {rtype} {body['value'][:20]!r}", r.status_code in (200, 201) and (expect is None or got == expect), (r.status_code, r.json, got))
+utf = ''.join(dig('utf.'+Z, 'TXT'))
+check('non-ASCII TXT kept whole', utf.count('\\195\\169') == 200, utf[:80])
+r = c.delete(f'/api/zones/{Z}/records/case/TXT', query_string={'value': '"Token-ABC"'}, headers=H)
+check('TXT match is case-sensitive', r.status_code == 200 and dig('case.'+Z, 'TXT') == ['"token-abc"'], (r.status_code, dig('case.'+Z, 'TXT')))
+# MX priority edited the way RecordModal now sends it (value without the number)
+r = c.put(f'/api/zones/{Z}/records/mx2/MX', json={'name':'mx2','type':'MX','value':'mail.example.net.','priority':20,'ttl':3600,'old_value':'10 mail.example.net.'}, headers=H)
+check('MX priority change applied', r.status_code == 200 and dig('mx2.'+Z, 'MX') == ['20 mail.example.net.'], (r.status_code, r.json, dig('mx2.'+Z, 'MX')))
+r = c.post('/api/zones', json={'name':'plus.example','primary_ns':'ns1.plus.example','admin_email':'hostmaster+dns@plus.example'}, headers=H)
+soa = dig('plus.example', 'SOA')
+check('SOA contact with "+" accepted', r.status_code in (200, 201) and soa and soa[0].split()[1] == 'hostmaster+dns.plus.example.', (r.status_code, r.json, soa))
+# an undeclared file left in the zones directory does not block creating the zone
+open('/var/lib/bind/zones/db.orphan.example', 'w').write('stale\n')
+r = c.post('/api/zones', json={'name':'orphan.example','primary_ns':'ns1.orphan.example','admin_email':'a@orphan.example'}, headers=H)
+aside = [f for f in os.listdir('/var/lib/bind/zones') if f.startswith('.orphan-db.orphan.example')]
+check('orphan zone file moved aside, zone created', r.status_code in (200, 201) and len(dig('orphan.example', 'SOA')) == 1 and len(aside) == 1, (r.status_code, r.json, aside))
+# a backup taken now, restored after the zone is deleted, brings the zone back
+open('/var/lib/bind/zones/db.stray.example', 'w').write('$TTL 60\n@ IN SOA ns. h. 1 1 1 1 1\n@ IN NS ns.example.net.\n')
+time.sleep(1)
+r = c.post('/api/backup/run', headers=H); check('backup before delete', r.status_code == 200, r.json)
+backups = [b['filename'] for b in c.get('/api/backup/list', headers=H).json['backups'] if 'pre-restore' not in b['filename']]
+pre_delete_backup = sorted(backups)[-1]
 # delete
 r = c.delete(f'/api/zones/{Z}', headers=H)
 check('zone delete', r.status_code == 200 and f'zone "{Z}"' not in open(CONF).read() and checkconf() and dig(Z,'SOA') == [], (r.status_code, r.json))
 check('other zone survives delete', len(dig('second.example','SOA')) == 1)
+r = c.post(f'/api/backup/{pre_delete_backup}/restore', headers=H)
+check('restore re-declares the deleted zone', r.status_code == 200 and Z in r.json.get('redeclared', []) and len(dig(Z, 'SOA')) == 1 and dig('mx2.'+Z, 'MX') == ['20 mail.example.net.'], (r.status_code, r.json))
+check('stray file not turned into a zone', 'db.stray.example' in r.json.get('skipped', []) and 'stray.example' not in open(CONF).read(), r.json)
+check('config valid after restore', checkconf())
 acts = {a['type'] for a in c.get('/api/dashboard/activity', headers=H).json['activity']}
 check('zone/record/backup actions audited', {'create','delete'} <= acts or len(acts) > 4, acts)
 print('  audit actions:', sorted(acts))
