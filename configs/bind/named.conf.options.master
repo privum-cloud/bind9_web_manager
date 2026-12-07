@@ -35,6 +35,9 @@ options {
 
     // Version hiding for security
     version "DNS Manager";
+    // Do not answer hostname.bind / id.server with the machine name.
+    hostname none;
+    server-id none;
 
     // Prevent zone file modification via DDNS
     allow-update { none; };

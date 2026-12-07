@@ -88,8 +88,9 @@ export const authAPI = {
 
   // 2FA endpoints
   setup2FA: () => api.post('/auth/2fa/setup'),
-  verify2FA: (code: string) => api.post('/auth/2fa/verify', { code }),
-  disable2FA: (password: string) => api.post('/auth/2fa/disable', { password }),
+  // Both end every other session of the user and return this one's new token.
+  verify2FA: (code: string) => api.post('/auth/2fa/verify', { code }).then(storeNewToken),
+  disable2FA: (password: string) => api.post('/auth/2fa/disable', { password }).then(storeNewToken),
   get2FAStatus: () => api.get('/auth/2fa/status'),
   regenerateBackupCodes: (password: string) => api.post('/auth/2fa/backup-codes', { password }),
 

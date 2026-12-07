@@ -174,17 +174,24 @@ def register_slave():
         return jsonify({'error': 'Token required'}), 401
 
     # The address is written into named.conf.local (ACL, also-notify) and used
-    # to build the push URL, so it must be a bare IP literal and nothing else.
+    # to build the push URL. It is the address the request came from: that is
+    # the one the slave's zone transfers will come from too. A different
+    # address in the body is refused, because otherwise one enrollment token
+    # could open zone transfers (and the agent token push) to any host.
     peer = normalize_ip(request.remote_addr or '')
+    if peer is None or ipaddress.ip_address(peer).is_unspecified:
+        return jsonify({'error': 'Could not determine slave address'}), 400
     claimed = data.get('ip_address')
     if claimed:
-        slave_ip = normalize_ip(claimed)
-        if slave_ip is None:
-            return jsonify({'error': 'ip_address must be a valid IP address'}), 400
-    else:
-        slave_ip = peer
-    if slave_ip is None or ipaddress.ip_address(slave_ip).is_unspecified:
-        return jsonify({'error': 'Could not determine slave address'}), 400
+        if normalize_ip(claimed) != peer:
+            current_app.logger.warning(
+                'Slave registration from %s claimed address %r; refused', peer, str(claimed)[:64]
+            )
+            return jsonify({
+                'error': 'Register from the address the slave uses to reach the master',
+                'connection_address': peer,
+            }), 400
+    slave_ip = peer
 
     hostname = data.get('hostname')
     if hostname is not None:
@@ -364,9 +371,7 @@ def update_slave_status(current_user, slave_id):
 @admin_required
 def list_tokens(current_user):
     """List all active integration tokens"""
-    # Cleanup expired tokens first
-    SlaveToken.cleanup_expired()
-
+    # Read-only: expired tokens are purged when a new one is generated.
     tokens = SlaveToken.get_active()
     return jsonify({
         'tokens': [t.to_dict() for t in tokens],
@@ -388,6 +393,8 @@ def generate_token(current_user):
 
     # Between one minute and 24 hours (1440 minutes)
     expiry_minutes = max(1, min(expiry_minutes, 1440))
+
+    SlaveToken.cleanup_expired()
 
     token = SlaveToken.generate(
         user_id=current_user.id,

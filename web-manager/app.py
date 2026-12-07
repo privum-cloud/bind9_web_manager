@@ -93,23 +93,28 @@ def create_app():
             'retry_after': e.get_response().headers.get('Retry-After', 60)
         }), 429
 
-    # Enable CORS for React frontend
-    # Configure allowed origins via CORS_ORIGINS env variable (comma-separated)
+    # CORS. The SPA is served by the same nginx as the API, so a production
+    # install needs none: it is enabled only for origins listed in CORS_ORIGINS
+    # (comma-separated), or for the local dev servers outside production.
+    # Authentication is a bearer header, never a cookie, so credentials are
+    # not allowed cross-origin.
     cors_origins_env = os.environ.get('CORS_ORIGINS', '')
     if cors_origins_env:
-        cors_origins = [origin.strip() for origin in cors_origins_env.split(',')]
-    else:
-        # Default development origins (no wildcard for security)
+        cors_origins = [origin.strip() for origin in cors_origins_env.split(',') if origin.strip()]
+    elif not is_production():
         cors_origins = ["http://localhost:3000", "http://localhost:5173", "http://localhost:8080"]
+    else:
+        cors_origins = []
 
-    CORS(app, resources={
-        r"/api/*": {
-            "origins": cors_origins,
-            "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-            "allow_headers": ["Content-Type", "Authorization"],
-            "supports_credentials": True
-        }
-    })
+    if cors_origins:
+        CORS(app, resources={
+            r"/api/*": {
+                "origins": cors_origins,
+                "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                "allow_headers": ["Content-Type", "Authorization"],
+                "supports_credentials": False
+            }
+        })
 
     # Register API blueprints
     from api.auth import auth_api

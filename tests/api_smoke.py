@@ -18,6 +18,7 @@ from models import db, User
 c = app.test_client()
 R = []
 def check(name, cond, extra=''):
+    cond = bool(cond)
     R.append(cond); print(('PASS' if cond else 'FAIL'), name, extra)
 def login(u, p, ip='198.51.100.1', code=None):
     body = {'username': u, 'password': p}
@@ -33,6 +34,7 @@ r = c.get('/api/auth/me', headers=H(tok)); check('/me allowed while pending', r.
 r = c.post('/api/auth/change-password', json={'current_password':'InitialPassw0rd!!','new_password':'short'}, headers=H(tok)); check('short password refused', r.status_code == 400, r.json)
 r = c.post('/api/auth/change-password', json={'current_password':'InitialPassw0rd!!','new_password':'A-much-longer-pass1'}, headers=H(tok)); check('password changed', r.status_code == 200, r.json.get('message'))
 new = r.json['token']
+r = c.post('/api/auth/change-password', json={'current_password':'A-much-longer-pass1','new_password':'A-much-longer-pass1'}, headers=H(new)); check('password reuse refused', r.status_code == 400, r.json)
 r = c.get('/api/users', headers=H(tok)); check('old token dead after password change', r.status_code == 401, r.status_code)
 r = c.get('/api/users', headers=H(new)); check('new token works', r.status_code == 200, r.status_code)
 
@@ -103,6 +105,20 @@ r1 = login('admin','A-much-longer-pass1', ip='203.0.113.50', code=code)
 r2 = login('admin','A-much-longer-pass1', ip='203.0.113.51', code=code)
 check('TOTP accepted once', r1.status_code == 200, r1.status_code); check('TOTP replay refused', r2.status_code == 401, r2.status_code)
 
+# 2FA enable/disable rotates sessions
+r = c.post('/api/users', json={'username':'tf','email':'tf@example.com','password':'Twofactor-pass-123','role':'viewer'}, headers=H(new2))
+with app.app_context():
+    u = User.query.filter_by(username='tf').first(); u.must_change_password = False; db.session.commit()
+a = login('tf','Twofactor-pass-123', ip='203.0.113.81').json['token']
+b = login('tf','Twofactor-pass-123', ip='203.0.113.82').json['token']
+r = c.post('/api/auth/2fa/setup', headers=H(a)); sec2 = r.json.get('secret')
+r = c.post('/api/auth/2fa/verify', json={'code': pyotp.TOTP(sec2).now()}, headers=H(a))
+check('2FA enable returns a new token', r.status_code == 200 and r.json.get('token'), (r.status_code, r.json))
+a2 = r.json.get('token')
+check('other session dead after 2FA enable', c.get('/api/zones', headers=H(b)).status_code == 401)
+check('rotated session works', c.get('/api/zones', headers=H(a2)).status_code == 200)
+check('CORS not offered to a foreign origin', 'Access-Control-Allow-Origin' not in c.get('/api', headers={'Origin':'https://evil.example'}).headers)
+
 # slave endpoints
 check('/api/slaves/zones requires a slave', c.get('/api/slaves/zones', headers={'X-Forwarded-For':'203.0.113.60'}).status_code == 401)
 check('/api/slaves/config bad token', c.get('/api/slaves/config?token=bogus', headers={'X-Forwarded-For':'203.0.113.60'}).status_code == 401)
@@ -112,13 +128,15 @@ et = r.json['token']['token']
 r = c.get('/api/slaves/tokens', headers=H(adm)); check('token list does not expose values', all('token' not in t for t in r.json['tokens']))
 r = c.post('/api/slaves/config', headers={'X-Slave-Token': et, 'X-Forwarded-For':'203.0.113.70'}); check('config via header ok, no rndc key', r.status_code == 200 and 'rndc_key' not in r.json, r.status_code)
 r = c.get('/api/slaves/config', headers={'X-Slave-Token': et, 'X-Forwarded-For':'203.0.113.71'}); check('token pinned to first IP (replay from other host refused)', r.status_code == 401, r.status_code)
+r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '198.51.100.200', 'hostname':'s1'}, headers={'X-Forwarded-For':'203.0.113.70'})
+check('register refuses an address other than the connection', r.status_code == 400, (r.status_code, r.json))
 for bad in ['192.0.2.1; }; controls { inet * allow { any; } keys {"rndc-key";}; }; acl "z" { none', '203.0.113.5:8080/x#', 'evil.example.com', '0.0.0.0']:
     r = c.post('/api/slaves/register', json={'token': et, 'ip_address': bad, 'hostname':'s1'}, headers={'X-Forwarded-For':'203.0.113.70'})
     check(f'register rejects ip {bad[:24]!r}', r.status_code == 400, r.status_code)
 r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.70', 'hostname':'s1; evil'}, headers={'X-Forwarded-For':'203.0.113.70'}); check('register rejects bad hostname', r.status_code == 400)
-r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.70', 'hostname':'s1.example.com'}, headers={'X-Forwarded-For':'203.0.113.99'}); check('register from non-pinned IP refused', r.status_code == 401, r.status_code)
+r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.99', 'hostname':'s1.example.com'}, headers={'X-Forwarded-For':'203.0.113.99'}); check('register from non-pinned IP refused', r.status_code == 401, r.status_code)
 r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.70', 'hostname':'s1.example.com'}, headers={'X-Forwarded-For':'203.0.113.70'}); check('register ok', r.status_code == 200, (r.status_code, r.json))
-r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.72'}, headers={'X-Forwarded-For':'203.0.113.70'}); check('token single use', r.status_code == 401)
+r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.70'}, headers={'X-Forwarded-For':'203.0.113.70'}); check('token single use', r.status_code == 401)
 check('registered slave may read zone list', c.get('/api/slaves/zones', headers={'X-Forwarded-For':'203.0.113.70'}).status_code == 200)
 r = c.post('/api/slaves/heartbeat', json={'ip_address':'203.0.113.70'}, headers={'X-Forwarded-For':'203.0.113.88'}); check('heartbeat spoof from other IP refused', r.status_code == 404, r.status_code)
 r = c.post('/api/slaves/heartbeat', json={}, headers={'X-Forwarded-For':'203.0.113.70'}); check('heartbeat ok, minimal body', r.status_code == 200 and r.json == {'status':'ok'}, r.json)

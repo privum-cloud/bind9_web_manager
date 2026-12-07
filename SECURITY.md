@@ -100,8 +100,10 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
 ### API Security
 
 1. **CORS Configuration**
+   - The bundled UI is served from the same origin as the API and needs no CORS. In
+     production no cross-origin access is allowed unless you list origins:
    ```bash
-   # In .env - restrict to your domains
+   # In .env - only if another site must call the API from a browser
    CORS_ORIGINS=https://dns.example.com,https://admin.example.com
    ```
 

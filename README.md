@@ -104,7 +104,7 @@ The ones that matter most:
 |---|---|---|
 | `FLASK_SECRET_KEY` | JWT signing key — **required**, generate a random one | – |
 | `FLASK_ENV` | `production` or `development` | `production` |
-| `CORS_ORIGINS` | Comma-separated allowed origins | localhost |
+| `CORS_ORIGINS` | Comma-separated origins allowed to call the API from another site (the bundled UI needs none) | none in production; localhost dev servers otherwise |
 | `DATABASE_URL` | Set for PostgreSQL; unset uses SQLite | SQLite |
 | `KEYCLOAK_ENABLED` | Turn on SSO | `false` |
 

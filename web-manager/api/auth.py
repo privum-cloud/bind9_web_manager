@@ -259,6 +259,17 @@ def _setting_int(key, default):
         return default
 
 
+def _rotate_session(user):
+    """Revoke every token of `user` and return a fresh one for the caller.
+
+    Used when what a session was authenticated with changes (password, second
+    factor): sessions opened before the change must not outlive it.
+    """
+    UserSecurity.revoke_all_tokens(user.id)
+    claims = getattr(g, 'token_claims', None) or {}
+    return issue_token(user, claims.get('auth_type', 'local'))
+
+
 def _login_failed(username, reason, state=None):
     """Record a failed login and answer the same way for every reason."""
     audit_log('login_failed', 'auth', username, new_value={'reason': reason})
@@ -428,6 +439,9 @@ def change_password(current_user):
         )
         return jsonify({'error': 'Current password is incorrect'}), 401
 
+    if current_user.check_password(new_password):
+        return jsonify({'error': 'New password must be different from the current one'}), 400
+
     current_user.set_password(new_password)
     current_user.must_change_password = False  # Clear the flag after password change
     from models import db
@@ -435,9 +449,7 @@ def change_password(current_user):
 
     # Every token issued under the old password stops working; the caller gets
     # a fresh one so this session carries on.
-    UserSecurity.revoke_all_tokens(current_user.id)
-    claims = getattr(g, 'token_claims', None) or {}
-    token = issue_token(current_user, claims.get('auth_type', 'local'))
+    token = _rotate_session(current_user)
 
     audit_log('password_change', 'user', current_user.username, user=current_user)
 
@@ -517,11 +529,16 @@ def verify_2fa(current_user):
     # Enable 2FA and generate backup codes
     current_user.enable_totp()
 
+    # Sessions opened with the password alone end here; this one continues
+    # with the token returned below.
+    token = _rotate_session(current_user)
+
     audit_log('2fa_enabled', 'security', current_user.username, user=current_user)
 
     return jsonify({
         'message': '2FA enabled successfully',
-        'backup_codes': current_user.backup_codes
+        'backup_codes': current_user.backup_codes,
+        'token': token,
     })
 
 
@@ -538,14 +555,20 @@ def disable_2fa(current_user):
     if not data or 'password' not in data:
         return jsonify({'error': 'Password confirmation required'}), 400
 
-    if not current_user.check_password(data['password']):
+    if not isinstance(data.get('password'), str) or not current_user.check_password(data['password']):
+        UserSecurity.for_user(current_user.id).register_failure(
+            _setting_int('max_login_attempts', 5),
+            _setting_int('lockout_duration', 15),
+        )
         return jsonify({'error': 'Invalid password'}), 401
 
     current_user.disable_totp()
 
+    token = _rotate_session(current_user)
+
     audit_log('2fa_disabled', 'security', current_user.username, user=current_user)
 
-    return jsonify({'message': '2FA disabled successfully'})
+    return jsonify({'message': '2FA disabled successfully', 'token': token})
 
 
 @auth_api.route('/2fa/backup-codes', methods=['POST'])
