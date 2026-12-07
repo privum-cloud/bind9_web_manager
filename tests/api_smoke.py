@@ -153,6 +153,29 @@ r = c.post('/api/slaves/register', json={'token': et, 'ip_address': '203.0.113.7
 check('registered slave may read zone list', c.get('/api/slaves/zones', headers={'X-Forwarded-For':'203.0.113.70'}).status_code == 200)
 r = c.post('/api/slaves/heartbeat', json={'ip_address':'203.0.113.70'}, headers={'X-Forwarded-For':'203.0.113.88'}); check('heartbeat spoof from other IP refused', r.status_code == 404, r.status_code)
 r = c.post('/api/slaves/heartbeat', json={}, headers={'X-Forwarded-For':'203.0.113.70'}); check('heartbeat ok, minimal body', r.status_code == 200 and r.json == {'status':'ok'}, r.json)
+# zone pushes run in threads after the request has committed (and expired
+# its ORM objects): they must not touch the database
+import threading as _threading
+import services.slave_notifier as notifier
+thread_errors, pushed = [], []
+_threading.excepthook = lambda args: thread_errors.append(repr(args.exc_value))
+class _Resp:
+    status_code = 200
+    text = 'ok'
+def _slow_post(url, **kw):
+    time.sleep(0.3)  # the request commits and leaves its context meanwhile
+    pushed.append(url)
+    return _Resp()
+notifier.requests.post = _slow_post
+notifier._load_token = lambda: 't' * 64
+with app.app_context():
+    notifier.notify_zone_added('push-check.example')
+    db.session.commit()  # what audit_log() does right after, in the request
+    db.session.expire_all()
+time.sleep(1.0)
+check('zone push reaches the registered slave', any('203.0.113.70:5001/zones' in u for u in pushed), pushed)
+check('push thread does not touch the database', thread_errors == [], thread_errors)
+
 # zone/record validation at API (no BIND here)
 for body in [{'name':'a"b.com','primary_ns':'ns1.a.com','admin_email':'a@a.com'}, {'name':'ok.example','primary_ns':'ns1.ok.example','admin_email':'a@a.com','ttl':'3600\n$INCLUDE /etc/passwd'}, {'name':'localhost','primary_ns':'ns1.x.com','admin_email':'a@a.com'}]:
     r = c.post('/api/zones', json=body, headers=H(adm)); check(f"zone create rejects {body['name']!r}", r.status_code == 400, (r.status_code, r.json))
