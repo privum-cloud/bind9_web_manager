@@ -109,7 +109,10 @@ def _detect_primary_ip():
 class Config:
     """Base configuration"""
     # Flask
-    SECRET_KEY = os.environ.get('FLASK_SECRET_KEY', 'change-me-in-production-please')
+    # No default: a known signing key is an admin token for anyone who has read
+    # this file. create_app() refuses a missing or weak key in production and
+    # generates a throwaway one in development.
+    SECRET_KEY = os.environ.get('FLASK_SECRET_KEY', '')
 
     # Session
     PERMANENT_SESSION_LIFETIME = timedelta(minutes=30)
@@ -138,6 +141,8 @@ class Config:
     KEYCLOAK_JWKS_URL = KEYCLOAK_JWKS_URL
     KEYCLOAK_GROUP_MAPPING = KEYCLOAK_GROUP_MAPPING
     LOCAL_ADMIN_ENABLED = LOCAL_ADMIN_ENABLED
+    # TLS verification of the Keycloak endpoints. On unless explicitly disabled.
+    KEYCLOAK_VERIFY_SSL = os.environ.get('KEYCLOAK_VERIFY_SSL', 'true').lower() != 'false'
 
     # Backup
     BACKUP_PATH = os.environ.get('BACKUP_PATH', '/var/lib/dns-manager/backups' if not IS_DOCKER else '/backup')
@@ -175,20 +180,6 @@ class ProductionConfig(Config):
     DEBUG = False
     SESSION_COOKIE_SECURE = True
 
-    def __init__(self):
-        super().__init__()
-        # Validate secret key in production
-        if not validate_secret_key(self.SECRET_KEY):
-            import warnings
-            warnings.warn(
-                "\n" + "=" * 60 + "\n"
-                "SECURITY WARNING: Insecure SECRET_KEY detected!\n"
-                "Set FLASK_SECRET_KEY environment variable to a secure value.\n"
-                "Generate one with: python3 -c \"import secrets; print(secrets.token_hex(32))\"\n"
-                + "=" * 60 + "\n",
-                RuntimeWarning
-            )
-
 
 # Config selector
 config = {
@@ -201,3 +192,7 @@ def get_config():
     """Get configuration based on environment"""
     env = os.environ.get('FLASK_ENV', 'development')
     return config.get(env, config['default'])
+
+
+def is_production():
+    return os.environ.get('FLASK_ENV', 'development') == 'production'

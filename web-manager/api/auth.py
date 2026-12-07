@@ -4,12 +4,33 @@ Supports both local authentication and Keycloak SSO
 """
 from flask import Blueprint, request, jsonify, current_app, g
 from functools import wraps
+import bcrypt
 import jwt
 import datetime
+import secrets
 
-from models import User, audit_log
+from models import User, UserSecurity, RevokedToken, Settings, audit_log
 
 auth_api = Blueprint('auth_api', __name__, url_prefix='/api/auth')
+
+
+# Local sessions: how long one token lives, and for how long it can be renewed
+# through /refresh before the user has to log in again.
+TOKEN_LIFETIME = datetime.timedelta(hours=12)
+MAX_SESSION_AGE = datetime.timedelta(days=7)
+
+MIN_PASSWORD_LENGTH = 12
+
+# Reachable while a password change is pending -- and nothing else is.
+PASSWORD_CHANGE_EXEMPT = frozenset({
+    'auth_api.change_password',
+    'auth_api.get_current_user',
+    'auth_api.logout',
+})
+
+# Compared against when the user does not exist, so that an unknown user name
+# costs the same bcrypt round as a wrong password.
+_DUMMY_HASH = bcrypt.hashpw(b'dns-manager-timing-equalizer', bcrypt.gensalt()).decode()
 
 
 def get_limiter():
@@ -18,34 +39,102 @@ def get_limiter():
     return limiter
 
 
-def validate_local_token(token):
-    """Validate local HS256 JWT token"""
-    data = jwt.decode(
+def password_policy_error(password, username=None):
+    """Reason a new password is not acceptable, or None."""
+    if not isinstance(password, str):
+        return 'Password must be a string'
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return f'Password must be at least {MIN_PASSWORD_LENGTH} characters'
+    if len(password.encode('utf-8')) > 72:
+        # bcrypt ignores everything past 72 bytes.
+        return 'Password must be at most 72 bytes'
+    if username and password.lower() == str(username).lower():
+        return 'Password must not be the user name'
+    return None
+
+
+def issue_token(user, auth_type='local', session_started=None):
+    """Sign an API token for `user`."""
+    now = datetime.datetime.utcnow()
+    return jwt.encode({
+        'username': user.username,
+        'user_id': user.id,
+        'role': user.role,
+        'auth_type': auth_type,
+        'jti': secrets.token_urlsafe(16),
+        # Tokens issued before the user's current epoch are no longer valid.
+        'ep': UserSecurity.epoch_of(user.id),
+        'iat': now,
+        # When the login this token descends from happened; caps /refresh.
+        'sst': int((session_started or now).timestamp()),
+        'exp': now + TOKEN_LIFETIME,
+    }, current_app.config['SECRET_KEY'], algorithm='HS256')
+
+
+def decode_local_token(token):
+    return jwt.decode(
         token,
         current_app.config['SECRET_KEY'],
-        algorithms=['HS256']
+        algorithms=['HS256'],
+        options={'require': ['exp', 'jti', 'user_id']},
     )
-    return User.get_by_username(data['username'])
+
+
+def validate_local_token(token):
+    """Validate local HS256 JWT token"""
+    data = decode_local_token(token)
+
+    # By id, not by name: a deleted account whose name is re-used must not
+    # inherit the old account's outstanding tokens.
+    user = User.get_by_id(data['user_id'])
+    if not user or user.username != data.get('username'):
+        return None
+
+    if RevokedToken.is_revoked(data['jti']):
+        raise jwt.InvalidTokenError('Token has been revoked')
+    if data.get('ep') != UserSecurity.epoch_of(user.id):
+        raise jwt.InvalidTokenError('Token is no longer valid')
+
+    g.token_claims = data
+    return user
 
 
 def validate_keycloak_token(token):
     """Validate Keycloak RS256 JWT token and auto-provision user"""
     from api.keycloak_service import KeycloakService
-    import sys
+    from models import db
 
     payload = KeycloakService.validate_token(token)
     user_info = KeycloakService.extract_user_info(payload)
 
-    print(f"[SSO USER] Keycloak user_info: {user_info}", file=sys.stderr)
+    if not user_info['keycloak_id']:
+        raise ValueError('SSO token has no subject')
 
-    # Try to find existing user by Keycloak ID
+    # The Keycloak subject is the only identity that is trusted outright.
     user = User.get_by_keycloak_id(user_info['keycloak_id'])
-    print(f"[SSO USER] Found by keycloak_id: {user.username if user else None}", file=sys.stderr)
 
-    if not user:
-        # Try to find by email (user might exist from before SSO)
-        user = User.get_by_email(user_info['email'])
-        print(f"[SSO USER] Found by email: {user.username if user else None}", file=sys.stderr)
+    if not user and user_info['email']:
+        # An account that existed before SSO can be adopted by e-mail, but only
+        # on the identity provider's word that the address is verified, and
+        # never an administrator or an account that is already linked:
+        # otherwise anyone able to set their own e-mail in the realm could
+        # take over the account that owns it here.
+        existing = User.get_by_email(user_info['email'])
+        if existing:
+            adoptable = (
+                user_info['email_verified'] is True
+                and not existing.keycloak_id
+                and not existing.is_local_admin
+                and existing.role != 'admin'
+            )
+            if not adoptable:
+                current_app.logger.warning(
+                    'SSO login for subject %s refused: e-mail belongs to an '
+                    'account that cannot be linked automatically',
+                    user_info['keycloak_id'],
+                )
+                raise ValueError('SSO account conflicts with an existing user')
+            user = existing
 
     if not user:
         # Create new user from Keycloak
@@ -58,8 +147,6 @@ def validate_keycloak_token(token):
         )
     else:
         # Update existing user
-        from models import db
-
         if not user.keycloak_id:
             user.keycloak_id = user_info['keycloak_id']
             user.auth_source = 'keycloak'
@@ -86,13 +173,15 @@ def token_required(f):
         if 'Authorization' in request.headers:
             auth_header = request.headers['Authorization']
             if auth_header.startswith('Bearer '):
-                token = auth_header.split(' ')[1]
+                token = auth_header[len('Bearer '):].strip()
 
         if not token:
             return jsonify({'error': 'Token is missing'}), 401
 
         try:
-            # Try to detect token type by examining header
+            # The header is read unverified only to choose a validator; each
+            # validator pins its own algorithm, so the header cannot pick the
+            # key type.
             unverified_header = jwt.get_unverified_header(token)
             algorithm = unverified_header.get('alg', 'HS256')
 
@@ -104,7 +193,7 @@ def token_required(f):
                 user = validate_local_token(token)
 
             if not user:
-                return jsonify({'error': 'User not found'}), 401
+                return jsonify({'error': 'Invalid token'}), 401
             if not user.active:
                 return jsonify({'error': 'Account is disabled'}), 401
 
@@ -113,10 +202,18 @@ def token_required(f):
 
         except jwt.ExpiredSignatureError:
             return jsonify({'error': 'Token has expired'}), 401
-        except jwt.InvalidTokenError as e:
-            return jsonify({'error': f'Invalid token: {str(e)}'}), 401
-        except ValueError as e:
-            return jsonify({'error': str(e)}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'error': 'Invalid token'}), 401
+        except ValueError:
+            return jsonify({'error': 'Invalid token'}), 401
+
+        # A pending password change (the seeded admin, or an account whose
+        # password an administrator reset) is enforced here, not in the UI.
+        if user.must_change_password and request.endpoint not in PASSWORD_CHANGE_EXEMPT:
+            return jsonify({
+                'error': 'Password change required',
+                'must_change_password': True
+            }), 403
 
         return f(user, *args, **kwargs)
 
@@ -155,49 +252,78 @@ def permission_required(permission):
     return decorator
 
 
+def _setting_int(key, default):
+    try:
+        return max(0, int(Settings.get(key, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _login_failed(username, reason, state=None):
+    """Record a failed login and answer the same way for every reason."""
+    audit_log('login_failed', 'auth', username, new_value={'reason': reason})
+    if state is not None:
+        locked = state.register_failure(
+            _setting_int('max_login_attempts', 5),
+            _setting_int('lockout_duration', 15),
+        )
+        if locked:
+            audit_log('account_locked', 'auth', username)
+    return jsonify({'error': 'Invalid credentials'}), 401
+
+
 @auth_api.route('/login', methods=['POST'])
 def login():
     """Authenticate user and return JWT token
 
-    Rate limited to 5 attempts per minute to prevent brute-force attacks.
-    (Rate limit is applied via Flask-Limiter in app.py)
+    Rate limited per client address (see app.py) and locked per account after
+    repeated failures (max_login_attempts / lockout_duration settings).
 
     When Keycloak SSO is enabled, only local admin users can use this endpoint.
     """
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
-    if not data:
+    if not isinstance(data, dict):
         return jsonify({'error': 'No data provided'}), 400
 
     username = data.get('username')
     password = data.get('password')
     totp_code = data.get('totp_code')  # Optional 2FA code
 
-    if not username or not password:
+    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
         return jsonify({'error': 'Username and password required'}), 400
+    if totp_code is not None and not isinstance(totp_code, str):
+        totp_code = str(totp_code)
 
+    username = username.strip()[:150]
     user = User.get_by_username(username)
 
-    if not user:
-        audit_log('login_failed', 'auth', username, new_value={'reason': 'user_not_found'})
-        return jsonify({'error': 'Invalid credentials'}), 401
-
-    # When Keycloak is enabled, only allow local admin login
+    # With SSO on, password login is the break-glass path for local admins
+    # only. The answer is the same for every other name, existing or not.
     if current_app.config.get('KEYCLOAK_ENABLED'):
-        if not user.is_local_admin:
+        local_admin_allowed = current_app.config.get('LOCAL_ADMIN_ENABLED', True)
+        if not (user and user.is_local_admin and local_admin_allowed):
             audit_log('login_failed', 'auth', username, new_value={'reason': 'sso_required'})
             return jsonify({
                 'error': 'Local login is restricted. Please use SSO.',
                 'sso_required': True
             }), 401
 
+    if not user:
+        bcrypt.checkpw(password.encode('utf-8')[:72], _DUMMY_HASH.encode())
+        return _login_failed(username, 'user_not_found')
+
+    state = UserSecurity.for_user(user.id)
+
+    if state.is_locked():
+        audit_log('login_failed', 'auth', username, new_value={'reason': 'account_locked'})
+        return jsonify({'error': 'Account temporarily locked. Try again later.'}), 429
+
     if not user.check_password(password):
-        audit_log('login_failed', 'auth', username, new_value={'reason': 'invalid_password'})
-        return jsonify({'error': 'Invalid credentials'}), 401
+        return _login_failed(username, 'invalid_password', state)
 
     if not user.active:
-        audit_log('login_failed', 'auth', username, new_value={'reason': 'account_disabled'})
-        return jsonify({'error': 'Account is disabled'}), 401
+        return _login_failed(username, 'account_disabled')
 
     # Check 2FA if enabled
     if user.totp_enabled:
@@ -212,19 +338,19 @@ def login():
         # Verify TOTP code or backup code
         if not user.verify_totp(totp_code) and not user.verify_backup_code(totp_code):
             audit_log('login_failed', 'auth', username, new_value={'reason': 'invalid_2fa_code'})
+            if state.register_failure(
+                _setting_int('max_login_attempts', 5),
+                _setting_int('lockout_duration', 15),
+            ):
+                audit_log('account_locked', 'auth', username)
             return jsonify({'error': 'Invalid 2FA code'}), 401
+
+    state.register_success()
 
     # Update last login timestamp
     user.update_last_login()
 
-    # Generate JWT token
-    token = jwt.encode({
-        'username': user.username,
-        'user_id': user.id,
-        'role': user.role,
-        'auth_type': 'local',
-        'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=24)
-    }, current_app.config['SECRET_KEY'], algorithm='HS256')
+    token = issue_token(user, 'local')
 
     # Log successful login
     audit_log('login', 'auth', user.username, user=user, new_value={'method': 'local'})
@@ -245,13 +371,27 @@ def get_current_user(current_user):
 @auth_api.route('/refresh', methods=['POST'])
 @token_required
 def refresh_token(current_user):
-    """Refresh JWT token"""
-    token = jwt.encode({
-        'username': current_user.username,
-        'user_id': current_user.id,
-        'role': current_user.role,
-        'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=24)
-    }, current_app.config['SECRET_KEY'], algorithm='HS256')
+    """Refresh JWT token.
+
+    Only local sessions, and only up to MAX_SESSION_AGE after the login they
+    started with. An SSO session is renewed by signing in again, so that
+    disabling the account or changing its groups in the identity provider
+    takes effect within one token lifetime instead of never.
+    """
+    claims = getattr(g, 'token_claims', None)
+    if not claims or claims.get('auth_type') != 'local':
+        return jsonify({'error': 'Sign in again to renew this session'}), 401
+
+    started = datetime.datetime.utcfromtimestamp(claims.get('sst') or 0)
+    if datetime.datetime.utcnow() - started > MAX_SESSION_AGE:
+        return jsonify({'error': 'Session expired. Please log in again.'}), 401
+
+    token = issue_token(current_user, 'local', session_started=started)
+
+    # The token being traded in stops working.
+    RevokedToken.revoke(
+        claims['jti'], datetime.datetime.utcfromtimestamp(claims['exp'])
+    )
 
     return jsonify({'token': token})
 
@@ -260,9 +400,9 @@ def refresh_token(current_user):
 @token_required
 def change_password(current_user):
     """Change current user's password"""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
-    if not data:
+    if not isinstance(data, dict):
         return jsonify({'error': 'No data provided'}), 400
 
     current_password = data.get('current_password')
@@ -271,10 +411,21 @@ def change_password(current_user):
     if not current_password or not new_password:
         return jsonify({'error': 'Current and new password required'}), 400
 
-    if len(new_password) < 6:
-        return jsonify({'error': 'Password must be at least 6 characters'}), 400
+    policy_error = password_policy_error(new_password, current_user.username)
+    if policy_error:
+        return jsonify({'error': policy_error}), 400
+
+    state = UserSecurity.for_user(current_user.id)
+    if state.is_locked():
+        return jsonify({'error': 'Account temporarily locked. Try again later.'}), 429
 
     if not current_user.check_password(current_password):
+        # Counted like a failed login: a stolen token must not be a way to
+        # guess the password without limit.
+        state.register_failure(
+            _setting_int('max_login_attempts', 5),
+            _setting_int('lockout_duration', 15),
+        )
         return jsonify({'error': 'Current password is incorrect'}), 401
 
     current_user.set_password(new_password)
@@ -282,15 +433,26 @@ def change_password(current_user):
     from models import db
     db.session.commit()
 
+    # Every token issued under the old password stops working; the caller gets
+    # a fresh one so this session carries on.
+    UserSecurity.revoke_all_tokens(current_user.id)
+    claims = getattr(g, 'token_claims', None) or {}
+    token = issue_token(current_user, claims.get('auth_type', 'local'))
+
     audit_log('password_change', 'user', current_user.username, user=current_user)
 
-    return jsonify({'message': 'Password changed successfully'})
+    return jsonify({'message': 'Password changed successfully', 'token': token})
 
 
 @auth_api.route('/logout', methods=['POST'])
 @token_required
 def logout(current_user):
-    """Logout user (client should discard token)"""
+    """Logout user: the presented token is revoked server-side."""
+    claims = getattr(g, 'token_claims', None)
+    if claims:
+        RevokedToken.revoke(
+            claims['jti'], datetime.datetime.utcfromtimestamp(claims['exp'])
+        )
     audit_log('logout', 'auth', current_user.username, user=current_user)
     return jsonify({'message': 'Logged out successfully'})
 
@@ -336,12 +498,12 @@ def setup_2fa(current_user):
 @token_required
 def verify_2fa(current_user):
     """Verify TOTP code and enable 2FA"""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
-    if not data or 'code' not in data:
+    if not isinstance(data, dict) or 'code' not in data:
         return jsonify({'error': 'Verification code required'}), 400
 
-    code = data['code']
+    code = str(data['code'])
 
     if not current_user.totp_secret:
         return jsonify({'error': '2FA setup not initialized'}), 400
@@ -367,7 +529,7 @@ def verify_2fa(current_user):
 @token_required
 def disable_2fa(current_user):
     """Disable 2FA for current user"""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
     if not current_user.totp_enabled:
         return jsonify({'error': '2FA is not enabled'}), 400
@@ -390,7 +552,7 @@ def disable_2fa(current_user):
 @token_required
 def regenerate_backup_codes(current_user):
     """Regenerate backup codes (requires password)"""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
     if not current_user.totp_enabled:
         return jsonify({'error': '2FA is not enabled'}), 400
@@ -460,62 +622,46 @@ def sso_callback():
     if not current_app.config.get('KEYCLOAK_ENABLED'):
         return jsonify({'error': 'SSO is not enabled'}), 400
 
-    data = request.get_json()
-    print(f"[SSO DEBUG] Received data: {data}")
+    data = request.get_json(silent=True)
 
-    if not data:
+    if not isinstance(data, dict):
         return jsonify({'error': 'Request body required'}), 400
 
     auth_code = data.get('token')  # Frontend sends code as 'token' field
     redirect_uri = data.get('redirect_uri', 'http://localhost:3000/login/callback')
 
-    print(f"[SSO DEBUG] Auth code (first 20 chars): {auth_code[:20] if auth_code else 'None'}...")
-    print(f"[SSO DEBUG] Redirect URI: {redirect_uri}")
-
-    if not auth_code:
+    if not isinstance(auth_code, str) or not auth_code:
         return jsonify({'error': 'Authorization code required'}), 400
+    if not isinstance(redirect_uri, str):
+        return jsonify({'error': 'Invalid redirect_uri'}), 400
 
     try:
-        # Authorization codes from Keycloak contain UUIDs with hyphens
-        # JWT tokens are base64 encoded and don't contain hyphens in their parts
-        # Simple check: if the code contains hyphens, it's an auth code
-        is_auth_code = '-' in auth_code
+        # A JWT is three base64url segments separated by dots; a Keycloak
+        # authorization code is not. (Hyphens do not tell them apart: base64url
+        # uses them too.)
+        looks_like_jwt = auth_code.count('.') == 2 and auth_code.startswith('eyJ')
 
-        print(f"[SSO DEBUG] Contains hyphens: {is_auth_code}")
-
-        if not is_auth_code:
-            # Looks like a JWT token - validate directly
-            print("[SSO DEBUG] Detected JWT token format")
+        if looks_like_jwt:
             keycloak_token = auth_code
         else:
-            # Authorization code - exchange for token
-            print("[SSO DEBUG] Detected authorization code, exchanging...")
             from .keycloak_service import KeycloakService
             token_response = KeycloakService.exchange_code_for_token(auth_code, redirect_uri)
-            print(f"[SSO DEBUG] Token response keys: {token_response.keys() if token_response else 'None'}")
             keycloak_token = token_response.get('access_token')
 
             if not keycloak_token:
-                print("[SSO DEBUG] No access_token in response!")
-                return jsonify({'error': 'Failed to get access token from Keycloak'}), 401
+                return jsonify({'error': 'SSO authentication failed'}), 401
 
         # Validate Keycloak token and get/create user
         user = validate_keycloak_token(keycloak_token)
 
         if not user:
-            return jsonify({'error': 'Failed to authenticate user'}), 401
+            return jsonify({'error': 'SSO authentication failed'}), 401
 
         if not user.active:
             return jsonify({'error': 'Account is disabled'}), 401
 
         # Generate internal JWT for API calls
-        internal_token = jwt.encode({
-            'username': user.username,
-            'user_id': user.id,
-            'role': user.role,
-            'auth_type': 'keycloak',
-            'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=24)
-        }, current_app.config['SECRET_KEY'], algorithm='HS256')
+        internal_token = issue_token(user, 'keycloak')
 
         # Log SSO login
         audit_log('login', 'auth', user.username, user=user, new_value={'method': 'sso'})
@@ -526,12 +672,11 @@ def sso_callback():
         })
 
     except ValueError as e:
-        print(f"[SSO DEBUG] ValueError: {str(e)}")
-        audit_log('sso_login_failed', 'auth', 'unknown', new_value={'error': str(e)})
-        return jsonify({'error': str(e)}), 401
-    except Exception as e:
-        import traceback
-        print(f"[SSO DEBUG] Exception: {str(e)}")
-        traceback.print_exc()
-        audit_log('sso_login_failed', 'auth', 'unknown', new_value={'error': str(e)})
+        # Details (which may name internal hosts) go to the log, not the caller.
+        current_app.logger.warning('SSO login failed: %s', e)
+        audit_log('sso_login_failed', 'auth', 'unknown', new_value={'error': str(e)[:200]})
+        return jsonify({'error': 'SSO authentication failed'}), 401
+    except Exception:
+        current_app.logger.exception('SSO login failed unexpectedly')
+        audit_log('sso_login_failed', 'auth', 'unknown', new_value={'error': 'internal error'})
         return jsonify({'error': 'SSO authentication failed'}), 500

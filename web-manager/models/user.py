@@ -46,11 +46,20 @@ class User(db.Model):
         self.password_hash = bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
 
     def check_password(self, password):
-        """Verify password against hash"""
-        return bcrypt.checkpw(
-            password.encode('utf-8'),
-            self.password_hash.encode('utf-8')
-        )
+        """Verify password against hash.
+
+        SSO-provisioned users have no local password (empty hash): for them
+        this is always False rather than a bcrypt "invalid salt" error.
+        """
+        if not self.password_hash or not isinstance(password, str):
+            return False
+        try:
+            return bcrypt.checkpw(
+                password.encode('utf-8'),
+                self.password_hash.encode('utf-8')
+            )
+        except ValueError:
+            return False
 
     def update_last_login(self):
         """Update last login timestamp"""
@@ -91,13 +100,40 @@ class User(db.Model):
         totp = pyotp.TOTP(self.totp_secret)
         return totp.provisioning_uri(name=self.email, issuer_name="DNS Web Manager")
 
-    def verify_totp(self, code):
-        """Verify a TOTP code"""
+    def verify_totp(self, code, consume=True):
+        """Verify a TOTP code (one time step of tolerance either side).
+
+        A code is accepted once: the time step it belongs to is remembered and
+        that step or any earlier one is refused afterwards, so a code observed
+        on the wire or over a shoulder cannot be replayed within its window.
+        """
+        import hmac
+        import time
         import pyotp
-        if not self.totp_secret:
+        from .security import UserSecurity
+
+        if not self.totp_secret or not isinstance(code, str):
             return False
+        code = code.strip().replace(' ', '')
         totp = pyotp.TOTP(self.totp_secret)
-        return totp.verify(code, valid_window=1)  # Allow 1 window tolerance
+        current_step = int(time.time()) // totp.interval
+
+        matched_step = None
+        for step in (current_step - 1, current_step, current_step + 1):
+            expected = totp.at(step * totp.interval)
+            if hmac.compare_digest(expected, code):
+                matched_step = step
+                break
+        if matched_step is None:
+            return False
+
+        state = UserSecurity.for_user(self.id)
+        if state.totp_last_step is not None and matched_step <= state.totp_last_step:
+            return False
+        if consume:
+            state.totp_last_step = matched_step
+            db.session.commit()
+        return True
 
     def enable_totp(self):
         """Enable TOTP after verification"""
@@ -122,7 +158,7 @@ class User(db.Model):
 
     def verify_backup_code(self, code):
         """Verify and consume a backup code"""
-        if not self.backup_codes:
+        if not self.backup_codes or not isinstance(code, str):
             return False
         code = code.upper().replace('-', '').replace(' ', '')
         if code in self.backup_codes:
@@ -216,6 +252,11 @@ class User(db.Model):
     @classmethod
     def create_from_keycloak(cls, keycloak_id, username, email, role='viewer'):
         """Create a new user from Keycloak authentication"""
+        from sqlalchemy.exc import IntegrityError
+
+        if not keycloak_id or not username or not email:
+            raise ValueError('SSO account is missing a required attribute')
+
         user = cls(
             keycloak_id=keycloak_id,
             username=username,
@@ -227,5 +268,11 @@ class User(db.Model):
             active=True
         )
         db.session.add(user)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            # The username or e-mail belongs to another account. That account
+            # is never handed over: an administrator has to resolve it.
+            db.session.rollback()
+            raise ValueError('SSO account conflicts with an existing user')
         return user

@@ -6,6 +6,7 @@ Supports both PostgreSQL and SQLite
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+import secrets
 import sqlite3
 import os
 
@@ -78,10 +79,21 @@ def seed_initial_data():
                 role='admin',
                 active=True
             )
-            admin.set_password('admin')
+            # No well-known default password. ADMIN_INITIAL_PASSWORD sets it;
+            # otherwise a random one is generated and printed once. Either
+            # way it must be changed at first login (must_change_password).
+            initial_password = os.environ.get('ADMIN_INITIAL_PASSWORD')
+            generated = not initial_password
+            if generated:
+                initial_password = secrets.token_urlsafe(18)
+            admin.set_password(initial_password)
+            admin.is_local_admin = True
             db.session.add(admin)
             db.session.commit()
-            print("[DB] Created default admin user (admin/admin)")
+            if generated:
+                print(f"[DB] Created admin user. Initial password: {initial_password}")
+            else:
+                print("[DB] Created admin user with ADMIN_INITIAL_PASSWORD")
     except IntegrityError:
         # Another worker already created the admin user
         db.session.rollback()
