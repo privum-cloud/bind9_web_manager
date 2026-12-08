@@ -1,4 +1,4 @@
-import { Routes, Route } from 'react-router-dom'
+import { Routes, Route } from 'react-router'
 import { Layout } from '@/components/layout/Layout'
 import Login from '@/pages/Login'
 import SSOCallback from '@/pages/SSOCallback'
