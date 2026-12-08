@@ -29,6 +29,26 @@ interface UserFormData {
 
 export default function Users() {
   const { canManageUsers } = useAuth()
+
+  // Redirect if no permission
+  if (!canManageUsers) {
+    return (
+      <div className="flex flex-col items-center justify-center h-[60vh] space-y-4">
+        <ShieldX className="w-16 h-16 text-destructive" />
+        <h1 className="text-2xl font-bold">Access Denied</h1>
+        <p className="text-muted-foreground">
+          You don't have permission to manage users.
+        </p>
+      </div>
+    )
+  }
+
+  return <UsersPage />
+}
+
+// Rendered only once the permission check above has passed, so every
+// hook in it runs on every render (rules of hooks).
+function UsersPage() {
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
   const [showModal, setShowModal] = useState(false)
@@ -43,18 +63,6 @@ export default function Users() {
   const [showPassword, setShowPassword] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState<User | null>(null)
 
-  // Redirect if no permission
-  if (!canManageUsers) {
-    return (
-      <div className="flex flex-col items-center justify-center h-[60vh] space-y-4">
-        <ShieldX className="w-16 h-16 text-destructive" />
-        <h1 className="text-2xl font-bold">Access Denied</h1>
-        <p className="text-muted-foreground">
-          You don't have permission to manage users.
-        </p>
-      </div>
-    )
-  }
 
   const { data: users, isLoading } = useQuery({
     queryKey: ['users'],
@@ -133,6 +141,11 @@ export default function Users() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
+    // Same rule as the server (api/auth.py password_policy_error)
+    if (formData.password && formData.password.length < 12) {
+      setError('Password must be at least 12 characters')
+      return
+    }
     if (editingUser) {
       const updateData: Partial<UserFormData> = {
         email: formData.email,
@@ -341,6 +354,7 @@ export default function Users() {
                         setFormData({ ...formData, password: e.target.value })
                       }
                       required={!editingUser}
+                      minLength={12}
                       className="pr-10"
                     />
                     <button

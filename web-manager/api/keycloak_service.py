@@ -2,8 +2,11 @@
 DNS Web Manager - Keycloak SSO Service
 JWT validation and user provisioning for Keycloak integration
 """
-from jose import jwt, JWTError
+import json
+
+import jwt
 import requests
+from jwt.algorithms import RSAAlgorithm
 from cachetools import TTLCache
 from flask import current_app
 
@@ -23,8 +26,10 @@ class KeycloakService:
             return _jwks_cache[jwks_url]
 
         try:
-            # Note: verify=False for development with self-signed certs
-            verify_ssl = current_app.config.get('KEYCLOAK_VERIFY_SSL', False)
+            # The signing keys are trusted as-is, so the channel they arrive
+            # on must be authenticated. KEYCLOAK_VERIFY_SSL=false is for a
+            # lab with a self-signed certificate only.
+            verify_ssl = current_app.config.get('KEYCLOAK_VERIFY_SSL', True)
             response = requests.get(jwks_url, timeout=10, verify=verify_ssl)
             response.raise_for_status()
             jwks = response.json()
@@ -35,15 +40,15 @@ class KeycloakService:
 
     @staticmethod
     def get_public_key(token):
-        """Get the public key that matches the token's kid"""
+        """Get the RSA public key that matches the token's kid"""
         jwks = KeycloakService.get_jwks()
-        unverified_header = jwt.get_unverified_header(token)
+        kid = jwt.get_unverified_header(token).get('kid')
 
         for key in jwks.get('keys', []):
-            if key.get('kid') == unverified_header.get('kid'):
-                return key
+            if kid and key.get('kid') == kid and key.get('kty') == 'RSA':
+                return RSAAlgorithm.from_jwk(json.dumps(key))
 
-        raise JWTError("Unable to find matching key in JWKS")
+        raise jwt.InvalidTokenError("Unable to find matching key in JWKS")
 
     @staticmethod
     def validate_token(token):
@@ -56,21 +61,28 @@ class KeycloakService:
             realm = current_app.config['KEYCLOAK_REALM']
             issuer = f"{server_url}/realms/{realm}"
 
+            # RS256 only, whatever the header says.
             payload = jwt.decode(
                 token,
                 public_key,
                 algorithms=['RS256'],
-                audience=current_app.config['KEYCLOAK_CLIENT_ID'],
                 issuer=issuer,
-                options={
-                    'verify_aud': True,
-                    'verify_iss': True,
-                    'verify_exp': True
-                }
+                options={'require': ['exp', 'iat', 'sub', 'iss'], 'verify_aud': False},
             )
 
+            # The token must have been issued to this client: either it names
+            # the client in "aud" (Keycloak's audience mapper), or the client
+            # is its authorised party ("azp", which Keycloak always sets on
+            # access tokens). A token minted for another client of the same
+            # realm has neither.
+            client_id = current_app.config['KEYCLOAK_CLIENT_ID']
+            audience = payload.get('aud')
+            audiences = audience if isinstance(audience, list) else [audience]
+            if client_id not in audiences and payload.get('azp') != client_id:
+                raise jwt.InvalidAudienceError('Token was not issued to this client')
+
             return payload
-        except JWTError as e:
+        except jwt.PyJWTError as e:
             raise ValueError(f"Invalid Keycloak token: {str(e)}")
 
     @staticmethod
@@ -84,12 +96,23 @@ class KeycloakService:
 
         group_mapping = current_app.config.get('KEYCLOAK_GROUP_MAPPING', {})
 
-        # Normalize group names (handle nested groups like /parent/dns-admin)
+        # A group matches a mapping key by its full path, with or without the
+        # leading slash Keycloak adds when "full group path" is on. Matching on
+        # the last path segment alone let anyone able to create a subgroup
+        # called "dns-admin" anywhere in the realm become an administrator; to
+        # map a nested group, put its full path ("/infra/dns-admin") in
+        # KEYCLOAK_GROUP_MAPPING.
         normalized_groups = []
         for group in groups:
-            # Extract the last part of the group path
-            group_name = group.split('/')[-1] if '/' in group else group
-            normalized_groups.append(group_name)
+            if not isinstance(group, str):
+                continue
+            normalized_groups.append(group)
+            if group.startswith('/') and group.count('/') == 1:
+                normalized_groups.append(group[1:])
+        group_mapping = dict(group_mapping)
+        for key, value in list(group_mapping.items()):
+            if not key.startswith('/'):
+                group_mapping.setdefault('/' + key, value)
 
         # Check for admin first (highest priority)
         for group_name in normalized_groups:
@@ -112,10 +135,6 @@ class KeycloakService:
     @staticmethod
     def extract_user_info(payload):
         """Extract user information from Keycloak token payload"""
-        import sys
-        print(f"[SSO] Token payload keys: {payload.keys()}", file=sys.stderr)
-        print(f"[SSO] sub value: {payload.get('sub')}", file=sys.stderr)
-
         return {
             'keycloak_id': payload.get('sub'),
             'username': payload.get('preferred_username'),
@@ -123,7 +142,7 @@ class KeycloakService:
             'groups': payload.get('groups', []),
             'first_name': payload.get('given_name', ''),
             'last_name': payload.get('family_name', ''),
-            'email_verified': payload.get('email_verified', False)
+            'email_verified': payload.get('email_verified') is True
         }
 
     @staticmethod
@@ -149,9 +168,7 @@ class KeycloakService:
         token_url = f"{server_url}/realms/{realm}/protocol/openid-connect/token"
 
         try:
-            # Note: verify=False for development with self-signed certs
-            # In production, set KEYCLOAK_VERIFY_SSL=true
-            verify_ssl = current_app.config.get('KEYCLOAK_VERIFY_SSL', False)
+            verify_ssl = current_app.config.get('KEYCLOAK_VERIFY_SSL', True)
 
             response = requests.post(
                 token_url,
@@ -169,8 +186,7 @@ class KeycloakService:
             )
 
             if response.status_code != 200:
-                error_msg = response.json().get('error_description', 'Unknown error')
-                raise ValueError(f"Token exchange failed: {error_msg}")
+                raise ValueError(f"Token exchange failed with HTTP {response.status_code}")
 
             return response.json()
         except requests.RequestException as e:

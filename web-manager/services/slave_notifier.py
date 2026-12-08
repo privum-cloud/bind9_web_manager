@@ -6,13 +6,17 @@ Best-effort: failures are logged but never block the API response. Slaves
 reconcile themselves at startup via /api/slaves/zones so missed pushes are
 self-healing without a cron job.
 """
+import ipaddress
 import logging
 import threading
+from collections import namedtuple
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
 from models.slave import Slave
+from services.validation import is_valid_zone_file, is_valid_zone_name, normalize_ip
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +25,12 @@ log = logging.getLogger(__name__)
 AGENT_TOKEN_PATH = "/opt/dns-manager/slave-agent.token"
 DEFAULT_AGENT_PORT = 5001
 PUSH_TIMEOUT_SECONDS = 8
+
+# What a push thread needs to know about a slave, copied out of the ORM object
+# before the thread starts. The request's next commit (the audit log) expires
+# the ORM object, and reloading it from a thread outside the application
+# context raises.
+SlaveTarget = namedtuple('SlaveTarget', 'id ip_address')
 
 
 def _load_token() -> Optional[str]:
@@ -40,17 +50,33 @@ def _load_token() -> Optional[str]:
         return None
 
 
-def _slave_url(slave: Slave, path: str) -> str:
-    return f"http://{slave.ip_address}:{DEFAULT_AGENT_PORT}{path}"
+def _slave_url(slave: SlaveTarget, path: str) -> Optional[str]:
+    """Agent URL for a slave, or None if its stored address is not a bare IP.
+
+    The bearer token goes to whatever this URL names, so the host part must be
+    an address literal -- a stored value such as "198.51.100.7:8080/x#" would
+    otherwise send the fleet token to a host and port of the registrant's
+    choosing.
+    """
+    ip = normalize_ip(slave.ip_address)
+    if ip is None:
+        log.error("Slave #%s has an invalid address; not pushing to it", slave.id)
+        return None
+    host = f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
+    return f"http://{host}:{DEFAULT_AGENT_PORT}{path}"
 
 
-def _push_add(slave: Slave, zone_name: str, zone_file: str, token: str) -> None:
+def _push_add(slave: SlaveTarget, zone_name: str, zone_file: str, token: str) -> None:
+    url = _slave_url(slave, "/zones")
+    if url is None:
+        return
     try:
         r = requests.post(
-            _slave_url(slave, "/zones"),
+            url,
             headers={"Authorization": f"Bearer {token}"},
             json={"name": zone_name, "file": zone_file},
             timeout=PUSH_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
         if r.status_code >= 400:
             log.warning(
@@ -63,12 +89,16 @@ def _push_add(slave: Slave, zone_name: str, zone_file: str, token: str) -> None:
         log.warning("Push add %s -> %s failed: %s", zone_name, slave.ip_address, exc)
 
 
-def _push_delete(slave: Slave, zone_name: str, token: str) -> None:
+def _push_delete(slave: SlaveTarget, zone_name: str, token: str) -> None:
+    url = _slave_url(slave, f"/zones/{quote(zone_name, safe='')}")
+    if url is None:
+        return
     try:
         r = requests.delete(
-            _slave_url(slave, f"/zones/{zone_name}"),
+            url,
             headers={"Authorization": f"Bearer {token}"},
             timeout=PUSH_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
         if r.status_code >= 400:
             log.warning(
@@ -81,12 +111,13 @@ def _push_delete(slave: Slave, zone_name: str, token: str) -> None:
         log.warning("Push delete %s -> %s failed: %s", zone_name, slave.ip_address, exc)
 
 
-def _fanout(targets: list[Slave], func, *args) -> None:
-    """Run `func(slave, *args)` against every target in parallel daemon threads.
+def _fanout(slaves: list[Slave], func, *args) -> None:
+    """Run `func(target, *args)` against every slave in parallel daemon threads.
     Daemon threads are fine — even if API process exits, slaves can be
     re-reconciled on their next startup."""
-    for slave in targets:
-        threading.Thread(target=func, args=(slave, *args), daemon=True).start()
+    targets = [SlaveTarget(slave.id, slave.ip_address) for slave in slaves]
+    for target in targets:
+        threading.Thread(target=func, args=(target, *args), daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -94,18 +125,24 @@ def _fanout(targets: list[Slave], func, *args) -> None:
 # ---------------------------------------------------------------------------
 def notify_zone_added(zone_name: str, zone_file: Optional[str] = None) -> None:
     """Fire-and-forget push to all active slaves to add this zone as secondary."""
+    zone_file = zone_file or f"db.{zone_name}"
+    if not is_valid_zone_name(zone_name) or not is_valid_zone_file(zone_file):
+        log.error("Refusing to push zone with an invalid name or file: %r", zone_name)
+        return
     token = _load_token()
     if not token:
         return
     slaves = Slave.get_active()
     if not slaves:
         return
-    zone_file = zone_file or f"db.{zone_name}"
     _fanout(slaves, _push_add, zone_name, zone_file, token)
 
 
 def notify_zone_deleted(zone_name: str) -> None:
     """Fire-and-forget push to all active slaves to remove this zone."""
+    if not is_valid_zone_name(zone_name):
+        log.error("Refusing to push delete for an invalid zone name: %r", zone_name)
+        return
     token = _load_token()
     if not token:
         return

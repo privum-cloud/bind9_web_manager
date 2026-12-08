@@ -41,7 +41,10 @@ DATA_DIR="${INSTALL_DIR}/data"
 LOG_DIR="/var/log/dns-manager"
 WEB_DIR="/var/www/dns-manager"
 SERVICE_USER="dns-manager"
-TEMP_DIR="/tmp/dns-manager-install"
+# Set by download_source(): a private mktemp directory. A fixed path under /tmp
+# can be created in advance by any local user, who then owns the tree root
+# builds, installs and runs code from.
+TEMP_DIR=""
 
 # BIND resolver behaviour. These servers answer authoritatively for their own
 # zones and forward everything else, so internal clients can point at them as
@@ -117,7 +120,7 @@ show_usage() {
     echo ""
     echo "Examples:"
     echo "  sudo bash install.sh --master"
-    echo "  sudo bash install.sh --slave --master-ip=192.168.1.10 --token=abc123"
+    echo "  sudo bash install.sh --slave --master-ip=192.0.2.10 --token=<TOKEN>"
     echo ""
     exit 0
 }
@@ -265,7 +268,8 @@ generate_admin_password() {
 download_source() {
     log_info "Downloading PRIVUM DNS Manager v${APP_VERSION}..."
 
-    mkdir -p "$TEMP_DIR"
+    TEMP_DIR=$(mktemp -d /tmp/dns-manager-install.XXXXXXXXXX)
+    trap 'rm -rf "$TEMP_DIR"' EXIT
     cd "$TEMP_DIR"
 
     # Try to download release tarball
@@ -473,13 +477,23 @@ install_api() {
     "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip
     "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
 
-    SECRET_KEY=$(generate_secret_key)
+    # Keep the signing key across re-runs (a new one logs everybody out), but
+    # replace one that is missing or too short to be safe.
+    SECRET_KEY=""
+    if [ -f "${INSTALL_DIR}/.env" ]; then
+        SECRET_KEY=$(grep -E '^FLASK_SECRET_KEY=' "${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2-)
+    fi
+    if [ "${#SECRET_KEY}" -lt 32 ]; then
+        SECRET_KEY=$(generate_secret_key)
+    fi
 
     # Without this the API falls back to detecting its own address, and an older
     # fallback of 127.0.0.1 is what put a loopback nameserver A record into every
     # zone created through the UI.
     SERVER_IP="${SERVER_IP:-$(hostname -I | awk '{print $1}')}"
 
+    # Created empty with its final mode first, so the key is never readable.
+    install -m 600 /dev/null "${INSTALL_DIR}/.env"
     cat > "${INSTALL_DIR}/.env" << EOF
 FLASK_ENV=production
 FLASK_SECRET_KEY=${SECRET_KEY}
@@ -499,6 +513,24 @@ EOF
     chown -R ${SERVICE_USER}:${SERVICE_USER} "$LOG_DIR"
     chmod 600 "${INSTALL_DIR}/.env"
 
+    # The database holds password hashes, TOTP secrets and enrollment tokens;
+    # the access log holds client addresses. Neither is for other local users.
+    chmod 750 "$DATA_DIR" "$LOG_DIR" "${INSTALL_DIR}/backups"
+    find "$DATA_DIR" -maxdepth 1 -type f -exec chmod 600 {} +
+
+    # The recursive chown above also took these; they are root's.
+    for secret_file in slave-agent.token admin-password.txt slave-token.txt; do
+        if [ -f "${INSTALL_DIR}/${secret_file}" ]; then
+            if [ "$secret_file" == "slave-agent.token" ]; then
+                chown root:${SERVICE_USER} "${INSTALL_DIR}/${secret_file}"
+                chmod 640 "${INSTALL_DIR}/${secret_file}"
+            else
+                chown root:root "${INSTALL_DIR}/${secret_file}"
+                chmod 600 "${INSTALL_DIR}/${secret_file}"
+            fi
+        fi
+    done
+
     usermod -aG ${BIND_GROUP} ${SERVICE_USER}
     chmod 775 "$BIND_ZONES_DIR"
     chmod g+s "$BIND_ZONES_DIR"
@@ -508,8 +540,9 @@ EOF
     chmod 664 "$NAMED_CONF_LOCAL"
 
     log_info "Installing systemd service..."
-    sed "s|{{SECRET_KEY}}|${SECRET_KEY}|g" \
-        "${TEMP_DIR}/configs/systemd/dns-manager-api.service" > /etc/systemd/system/dns-manager-api.service
+    # The unit carries no secrets: it reads them from the 0600 .env.
+    install -m 644 "${TEMP_DIR}/configs/systemd/dns-manager-api.service" \
+        /etc/systemd/system/dns-manager-api.service
 
     if [ "$DISTRO_FAMILY" == "rhel" ]; then
         sed -i "s|/var/lib/bind/zones|${BIND_ZONES_DIR}|g" /etc/systemd/system/dns-manager-api.service
@@ -518,7 +551,8 @@ EOF
 
     systemctl daemon-reload
     systemctl enable dns-manager-api
-    systemctl start dns-manager-api
+    # restart, not start: on a re-run the new code and unit must be picked up.
+    systemctl restart dns-manager-api
 
     sleep 3
     if systemctl is-active --quiet dns-manager-api; then
@@ -536,35 +570,61 @@ create_admin_user() {
     ADMIN_PASSWORD=$(generate_admin_password)
 
     cd "${INSTALL_DIR}"
-    # Run as dns-manager user to ensure database is created with correct ownership
-    sudo -u ${SERVICE_USER} "${INSTALL_DIR}/venv/bin/python" << EOF
+    # Run as dns-manager user to ensure database is created with correct ownership.
+    # The password is handed over in a 0600 file owned by the service user:
+    # on a command line (sudo ... env VAR=value) it would be readable by every
+    # local user in /proc while Python runs. A re-run never resets the
+    # password of an admin that is already in use: only an account nobody has
+    # logged in to yet (the one the API seeds on first start) is given a new one.
+    ADMIN_PASSWORD_FILE=$(mktemp)
+    chown "${SERVICE_USER}" "$ADMIN_PASSWORD_FILE"
+    chmod 600 "$ADMIN_PASSWORD_FILE"
+    printf '%s' "${ADMIN_PASSWORD}" > "$ADMIN_PASSWORD_FILE"
+    ADMIN_RESULT=$(sudo -u ${SERVICE_USER} env ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE}" \
+        "${INSTALL_DIR}/venv/bin/python" << EOF
+import os
 import sys
 sys.path.insert(0, '${INSTALL_DIR}')
 from app import app
 from models import db, User
 
+with open(os.environ['ADMIN_PASSWORD_FILE']) as handle:
+    password = handle.read()
+
 with app.app_context():
     existing = User.query.filter_by(username='admin').first()
-    if existing:
-        existing.set_password('${ADMIN_PASSWORD}')
-        db.session.commit()
+    if existing and existing.last_login is not None:
+        print('kept')
     else:
-        admin = User(
-            username='admin',
-            email='admin@localhost',
-            role='admin',
-            is_active=True
-        )
-        admin.set_password('${ADMIN_PASSWORD}')
-        db.session.add(admin)
+        if existing:
+            admin = existing
+        else:
+            admin = User(
+                username='admin',
+                email='admin@localhost',
+                role='admin',
+                active=True
+            )
+            db.session.add(admin)
+        admin.set_password(password)
+        # Break-glass account: keeps password login when SSO is enabled.
+        admin.is_local_admin = True
+        admin.must_change_password = True
         db.session.commit()
+        print('set')
 EOF
+)
 
-    echo "${ADMIN_PASSWORD}" > "${INSTALL_DIR}/admin-password.txt"
-    chmod 600 "${INSTALL_DIR}/admin-password.txt"
-    chown root:root "${INSTALL_DIR}/admin-password.txt"
+    rm -f "$ADMIN_PASSWORD_FILE"
 
-    log_success "Admin user created"
+    if [ "$(echo "$ADMIN_RESULT" | tail -n1)" == "set" ]; then
+        ADMIN_PASSWORD_SET="yes"
+        install -m 600 -o root -g root /dev/null "${INSTALL_DIR}/admin-password.txt"
+        echo "${ADMIN_PASSWORD}" > "${INSTALL_DIR}/admin-password.txt"
+        log_success "Admin user created"
+    else
+        log_info "Existing admin account kept (password unchanged)"
+    fi
 }
 
 build_frontend() {
@@ -573,7 +633,8 @@ build_frontend() {
     cd "${TEMP_DIR}/frontend"
 
     log_info "Installing npm dependencies..."
-    npm install
+    # ci: exactly what package-lock.json pins, nothing resolved at install time.
+    npm ci
 
     log_info "Building production bundle..."
     npm run build
@@ -644,23 +705,40 @@ configure_firewall() {
     if command -v ufw &> /dev/null; then
         ufw allow 53/tcp comment "DNS TCP" 2>/dev/null || true
         ufw allow 53/udp comment "DNS UDP" 2>/dev/null || true
-        ufw allow 80/tcp comment "HTTP" 2>/dev/null || true
-        ufw allow 443/tcp comment "HTTPS" 2>/dev/null || true
+        if [ "$MODE" == "master" ]; then
+            ufw allow 80/tcp comment "HTTP" 2>/dev/null || true
+            ufw allow 443/tcp comment "HTTPS" 2>/dev/null || true
+        else
+            # Nothing serves HTTP on a slave. The agent port is for the master
+            # only: it edits BIND's configuration.
+            ufw allow from "${MASTER_IP}" to any port 5001 proto tcp \
+                comment "DNS Manager slave-agent (master only)" 2>/dev/null || true
+        fi
         log_success "UFW rules added"
     elif command -v firewall-cmd &> /dev/null; then
         firewall-cmd --permanent --add-service=dns 2>/dev/null || true
-        firewall-cmd --permanent --add-service=http 2>/dev/null || true
-        firewall-cmd --permanent --add-service=https 2>/dev/null || true
+        if [ "$MODE" == "master" ]; then
+            firewall-cmd --permanent --add-service=http 2>/dev/null || true
+            firewall-cmd --permanent --add-service=https 2>/dev/null || true
+        else
+            firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=${MASTER_IP} port port=5001 protocol=tcp accept" 2>/dev/null || true
+        fi
         firewall-cmd --reload 2>/dev/null || true
         log_success "firewalld rules added"
     else
         log_warn "No firewall detected"
+        if [ "$MODE" != "master" ]; then
+            log_warn "Restrict TCP 5001 on this host to the master (${MASTER_IP})."
+        fi
     fi
 }
 
 cleanup_temp() {
     log_info "Cleaning up temporary files..."
-    rm -rf "$TEMP_DIR"
+    cd /
+    if [ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ]; then
+        rm -rf "$TEMP_DIR"
+    fi
 }
 
 generate_slave_token() {
@@ -679,7 +757,8 @@ from datetime import datetime, timedelta
 with app.app_context():
     # Generate token using the model's method
     slave_token = SlaveToken.generate(user_id=None, expiry_minutes=1440)  # 24 hours
-    print(slave_token.token)
+    # Only the hash is stored; this is the one time the value is available.
+    print(slave_token.plaintext)
 EOF
 )
 
@@ -696,7 +775,11 @@ EOF
 
 print_master_summary() {
     SERVER_IP=$(hostname -I | awk '{print $1}')
-    ADMIN_PASS=$(cat "${INSTALL_DIR}/admin-password.txt" 2>/dev/null || echo "See ${INSTALL_DIR}/admin-password.txt")
+    if [ "${ADMIN_PASSWORD_SET:-no}" == "yes" ]; then
+        ADMIN_PASS=$(cat "${INSTALL_DIR}/admin-password.txt" 2>/dev/null || echo "See ${INSTALL_DIR}/admin-password.txt")
+    else
+        ADMIN_PASS="(unchanged: the existing admin account was kept)"
+    fi
     SLAVE_TOKEN=$(cat "${INSTALL_DIR}/slave-token.txt" 2>/dev/null || echo "<generate in web interface>")
 
     echo ""
@@ -712,7 +795,14 @@ print_master_summary() {
     echo "  Username: admin"
     echo "  Password: ${ADMIN_PASS}"
     echo ""
-    echo -e "${YELLOW}  ⚠ Delete ${INSTALL_DIR}/admin-password.txt after noting the password!${NC}"
+    if [ "${ADMIN_PASSWORD_SET:-no}" == "yes" ]; then
+        echo -e "${YELLOW}  ⚠ You will be asked to change it at first login.${NC}"
+        echo -e "${YELLOW}  ⚠ Delete ${INSTALL_DIR}/admin-password.txt after noting the password!${NC}"
+    fi
+    echo ""
+    echo -e "${YELLOW}  ⚠ This install serves plain HTTP: passwords and session tokens cross${NC}"
+    echo -e "${YELLOW}    the network unencrypted. Before exposing it beyond a trusted LAN,${NC}"
+    echo -e "${YELLOW}    enable the HTTPS server block in the nginx site config.${NC}"
     echo ""
     echo -e "${CYAN}══════════════════════════════════════════════════════════════=${NC}"
     echo -e "${CYAN}  SLAVE INSTALLATION COMMAND (copy & run on slave server):${NC}"
@@ -763,22 +853,25 @@ fetch_master_config() {
     fi
 
     log_info "Validating integration token..."
-    CONFIG_RESPONSE=$(curl -s "${MASTER_URL}/api/slaves/config?token=${MASTER_TOKEN}")
+    # The token travels in a header: a query string ends up in the master's
+    # access logs. Masters older than this installer only read the query
+    # string, hence the fallback.
+    CONFIG_RESPONSE=$(curl -s -X POST "${MASTER_URL}/api/slaves/config" \
+        -H "X-Slave-Token: ${MASTER_TOKEN}")
 
-    if echo "$CONFIG_RESPONSE" | jq -e '.error' > /dev/null 2>&1; then
-        ERROR_MSG=$(echo "$CONFIG_RESPONSE" | jq -r '.error')
-        log_error "Failed to get configuration: $ERROR_MSG"
+    if ! echo "$CONFIG_RESPONSE" | jq -e '.zones' > /dev/null 2>&1; then
+        CONFIG_RESPONSE=$(curl -s -G "${MASTER_URL}/api/slaves/config" \
+            --data-urlencode "token=${MASTER_TOKEN}")
+    fi
+
+    if ! echo "$CONFIG_RESPONSE" | jq -e '.zones' > /dev/null 2>&1; then
+        ERROR_MSG=$(echo "$CONFIG_RESPONSE" | jq -r '.error // "unexpected response"' 2>/dev/null)
+        log_error "Failed to get configuration: ${ERROR_MSG:-no response}"
         exit 1
     fi
 
-    RNDC_KEY_CONTENT=$(echo "$CONFIG_RESPONSE" | jq -r '.rndc_key')
-    ZONES_JSON=$(echo "$CONFIG_RESPONSE" | jq -r '.zones')
+    ZONES_JSON=$(echo "$CONFIG_RESPONSE" | jq -c '.zones')
     SLAVE_AGENT_TOKEN=$(echo "$CONFIG_RESPONSE" | jq -r '.slave_agent_token // empty')
-
-    if [ -z "$RNDC_KEY_CONTENT" ] || [ "$RNDC_KEY_CONTENT" == "null" ]; then
-        log_error "Failed to get RNDC key from master"
-        exit 1
-    fi
 
     if [ -z "$SLAVE_AGENT_TOKEN" ]; then
         log_warn "Master did not return slave-agent token — slave-agent will be disabled."
@@ -797,8 +890,12 @@ configure_bind_slave() {
     chown -R ${BIND_USER}:${BIND_GROUP} "$BIND_ZONES_DIR"
     chown -R ${BIND_USER}:${BIND_GROUP} /var/log/named
 
+    # The slave has its own RNDC key. rndc only ever talks to the local named
+    # over loopback, so there is nothing to share with the master -- and a
+    # shared key would let any slave control the master's named.
     RNDC_KEY_PATH="${BIND_CONFIG_DIR}/rndc.key"
-    echo "$RNDC_KEY_CONTENT" > "$RNDC_KEY_PATH"
+    rm -f "$RNDC_KEY_PATH"
+    rndc-confgen -a -k rndc-key -c "$RNDC_KEY_PATH" > /dev/null
     chown root:${BIND_GROUP} "$RNDC_KEY_PATH"
     chmod 640 "$RNDC_KEY_PATH"
 
@@ -864,6 +961,14 @@ EOF
         ZONE_NAME=$(echo "$ZONES_JSON" | jq -r ".[$i].name")
         ZONE_FILE=$(echo "$ZONES_JSON" | jq -r ".[$i].file")
 
+        # Both values go straight into named.conf.local.
+        if ! [[ "$ZONE_NAME" =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$ ]] \
+            || ! [[ "$ZONE_FILE" =~ ^db\.[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] \
+            || [[ "$ZONE_FILE" == *..* ]]; then
+            log_warn "Skipping zone with an unexpected name or file: ${ZONE_NAME}"
+            continue
+        fi
+
         cat >> "$NAMED_CONF_LOCAL" << EOF
 
 zone "${ZONE_NAME}" {
@@ -924,11 +1029,35 @@ register_slave() {
     SLAVE_IP=$(hostname -I | awk '{print $1}')
     SLAVE_HOSTNAME=$(hostname -f 2>/dev/null || hostname)
 
-    curl -s -X POST "http://${MASTER_IP}/api/slaves/register" \
-        -H "Content-Type: application/json" \
-        -d "{\"token\": \"${MASTER_TOKEN}\", \"ip_address\": \"${SLAVE_IP}\", \"hostname\": \"${SLAVE_HOSTNAME}\"}" > /dev/null 2>&1 || true
+    # No ip_address: the master records the address this request comes from,
+    # which is the one zone transfers will come from too. `hostname -I` lists
+    # docker bridges and IPv6 addresses in no useful order.
+    REGISTER_BODY=$(jq -n --arg host "$SLAVE_HOSTNAME" '{hostname: $host}')
 
-    log_success "Slave registered"
+    REGISTER_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        "http://${MASTER_IP}/api/slaves/register" \
+        -H "Content-Type: application/json" \
+        -H "X-Slave-Token: ${MASTER_TOKEN}" \
+        -d "$REGISTER_BODY")
+
+    if [ "$REGISTER_STATUS" != "200" ]; then
+        # A master older than this installer only reads the token from the body.
+        REGISTER_BODY=$(jq -n --arg token "$MASTER_TOKEN" --arg ip "$SLAVE_IP" \
+            --arg host "$SLAVE_HOSTNAME" '{token: $token, ip_address: $ip, hostname: $host}')
+        REGISTER_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            "http://${MASTER_IP}/api/slaves/register" \
+            -H "Content-Type: application/json" \
+            -d "$REGISTER_BODY")
+    fi
+
+    if [ "$REGISTER_STATUS" == "200" ]; then
+        log_success "Slave registered"
+    else
+        log_error "Master refused the registration (HTTP ${REGISTER_STATUS})."
+        log_error "This slave is NOT allowed to transfer zones yet. Generate a new"
+        log_error "token on the master and run this installer again."
+        exit 1
+    fi
 }
 
 setup_slave_agent() {
@@ -947,6 +1076,7 @@ AGENT_PORT="5001"
 LOG_FILE="/var/log/dns-manager/sync.log"
 EOF
     chmod 600 "${INSTALL_DIR}/slave.conf"
+    chmod 750 "$INSTALL_DIR"
 
     # Shared token for master <-> slave-agent push.
     # If master didn't provide one (older master), agent will refuse to start
@@ -961,8 +1091,10 @@ EOF
 #!/bin/bash
 source /opt/dns-manager/slave.conf
 SLAVE_IP=$(hostname -I | awk '{print $1}')
+AGENT_TOKEN=$(cat /opt/dns-manager/slave-agent.token 2>/dev/null)
 curl -s -X POST "${MASTER_URL}/api/slaves/heartbeat" \
     -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${AGENT_TOKEN}" \
     -d "{\"ip_address\": \"${SLAVE_IP}\"}" > /dev/null 2>&1
 EOF
     chmod +x /usr/local/bin/dns-manager-heartbeat.sh
@@ -985,10 +1117,17 @@ EOF
             python3 -m venv "${INSTALL_DIR}/venv"
         fi
         "${INSTALL_DIR}/venv/bin/pip" install --upgrade pip > /dev/null
-        "${INSTALL_DIR}/venv/bin/pip" install flask requests > /dev/null
+        "${INSTALL_DIR}/venv/bin/pip" install \
+            -r "${INSTALL_DIR}/slave-agent/requirements.txt" > /dev/null
 
         install -m 644 "${TEMP_DIR}/configs/slave/slave-agent.service" \
             /etc/systemd/system/slave-agent.service
+
+        if [ "$DISTRO_FAMILY" == "rhel" ]; then
+            # /etc/named and /var/named/zones; never widen this to all of /etc.
+            sed -i "s|-/var/lib/bind/zones|-${BIND_ZONES_DIR}|; s|-/etc/bind |-${BIND_CONFIG_DIR} |" \
+                /etc/systemd/system/slave-agent.service
+        fi
 
         systemctl daemon-reload
         systemctl enable slave-agent.service

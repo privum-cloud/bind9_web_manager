@@ -36,12 +36,25 @@ export function RecordModal({ zoneName, record, onClose }: RecordModalProps) {
 
   useEffect(() => {
     if (record) {
+      // The listing returns MX and SRV data with the priority in front
+      // ("10 mail.example.com."). Split it into the priority field, otherwise
+      // the number in the value would win over whatever the field is set to.
+      let value = record.value
+      let priority = record.priority || 10
+      const parts = value.trim().split(/\s+/)
+      if (
+        (record.type === 'MX' && parts.length === 2 && /^\d+$/.test(parts[0])) ||
+        (record.type === 'SRV' && parts.length === 4 && /^\d+$/.test(parts[0]))
+      ) {
+        priority = parseInt(parts[0], 10)
+        value = parts.slice(1).join(' ')
+      }
       setFormData({
         name: record.name,
         type: record.type,
-        value: record.value,
+        value,
         ttl: record.ttl,
-        priority: record.priority || 10,
+        priority,
       })
     }
   }, [record])
@@ -57,7 +70,7 @@ export function RecordModal({ zoneName, record, onClose }: RecordModalProps) {
 
   const updateMutation = useMutation({
     mutationFn: (data: typeof formData) =>
-      zonesAPI.updateRecord(zoneName, record!.name, record!.type, data),
+      zonesAPI.updateRecord(zoneName, record!.name, record!.type, data, record!.value),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['zone', zoneName] })
       onClose()

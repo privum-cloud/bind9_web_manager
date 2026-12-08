@@ -32,8 +32,11 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    ```
 
 2. **Change default passwords immediately**
-   - The installer generates a random admin password
+   - The installer generates a random admin password; the API refuses every call
+     except a password change until it has been replaced
    - Delete `/opt/dns-manager/admin-password.txt` after noting the password
+   - There is no built-in default password: running the API by hand seeds `admin` with
+     `ADMIN_INITIAL_PASSWORD`, or with a random password printed once
 
 3. **Enable HTTPS**
    ```nginx
@@ -61,6 +64,12 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    - Zone transfers (AXFR) should only be allowed to known slave servers
    - The default configuration restricts this in `named.conf.options`
 
+3. **Slave agent port (TCP 5001)**
+   - The agent edits BIND's configuration as root. The installer opens 5001 to the master's
+     address only, and the agent itself refuses callers other than `MASTER_IP` (plus
+     `AGENT_ALLOW_FROM` in `slave.conf`), on top of the bearer token
+   - Master ↔ slave traffic is plain HTTP: keep it on a trusted network or a VPN
+
 3. **DNS query logging**
    - Enable query logging for security monitoring
    - Logs are stored in `/var/log/named/named.log`
@@ -78,33 +87,55 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    - Group-based role mapping
 
 3. **Password Policy**
-   - Minimum 12 characters
-   - Mix of uppercase, lowercase, numbers, symbols
-   - No password reuse
+   - Minimum 12 characters, enforced by the API (`MIN_PASSWORD_LENGTH` in `api/auth.py`)
+   - A password set by an administrator must be changed at next login
+
+4. **Account lockout**
+   - After `max_login_attempts` failures (default 5) from one address, that address is locked
+     out of that account for `lockout_duration` minutes (default 15). Wrong 2FA codes and
+     wrong current passwords count too. Setting `max_login_attempts` to 0 disables lockout
+   - The lock is per (account, address), so nobody can lock another person - or the
+     break-glass `admin` - out by guessing from their own machine. See "Unlock an account" in
+     `docs/OPERATIONS.md`
 
 ### API Security
 
 1. **CORS Configuration**
+   - The bundled UI is served from the same origin as the API and needs no CORS. In
+     production no cross-origin access is allowed unless you list origins:
    ```bash
-   # In .env - restrict to your domains
+   # In .env - only if another site must call the API from a browser
    CORS_ORIGINS=https://dns.example.com,https://admin.example.com
    ```
 
-2. **Rate Limiting**
-   - Login: 5 attempts per minute
-   - API: 200 requests per minute
+2. **Rate Limiting** (per client address, as seen by nginx)
+   - Login, password change, 2FA: 5 per minute
+   - Slave enrollment endpoints: 10 per minute
+   - API: 200 per minute, 1000 per hour
    - Backup: 5 per hour
+   - Counters live in each gunicorn worker's memory, so the effective limit is the configured
+     one times the number of workers (4). Point `RATELIMIT_STORAGE_URI` at Redis for exact limits
 
-3. **JWT Token Security**
-   - Tokens expire after 30 minutes
-   - Refresh tokens are rotated on each use
-   - Tokens are invalidated on logout
+3. **API tokens**
+   - HS256 JWTs signed with `FLASK_SECRET_KEY`; the API refuses to start in production without
+     a key of at least 32 characters
+   - Valid for 12 hours; local sessions can be renewed with `/api/auth/refresh` for up to 7 days
+     from the login, SSO sessions cannot (sign in again)
+   - Revoked server-side on logout and on refresh; every token of a user is revoked when their
+     password, role, status or user name changes
+   - Kept by the browser in `localStorage`. The Content-Security-Policy in the nginx config is
+     what keeps injected script from reading it: keep it when customising the site config
+
+4. **Slave enrollment tokens**
+   - Single use, short-lived, stored hashed, and bound to the first address that presents them
+   - Sent in the `X-Slave-Token` header; never returned by the API after creation
 
 ### Database Security
 
 1. **SQLite (default)**
-   - Database file has 600 permissions
+   - Database file has 600 permissions, its directory 750, owned by the service user
    - Located in `/opt/dns-manager/data/`
+   - Holds password hashes, TOTP secrets and the slave enrollment token hashes
    - Regular backups recommended
 
 2. **PostgreSQL (optional)**
@@ -114,9 +145,11 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
 
 ### Backup Security
 
-1. **Encrypt backups**
-   - Backups contain zone files and database
-   - Store in secure location with restricted access
+1. **Protect backups**
+   - Backup archives contain the zone files and named.conf.local; they are written 0600
+   - Backups are not encrypted: copy them off the host only to storage with restricted access
+   - A restore only accepts regular `zones/db.*` files from the archive, validates each with
+     `named-checkzone`, and takes a `-pre-restore` snapshot first
 
 2. **Retention Policy**
    - Default: 7 daily, 4 weekly, 12 monthly
@@ -162,12 +195,17 @@ Logs are stored in the database and can be viewed in the web interface under **A
    - Only authoritative queries are served
 
 2. **Zone File Injection**
-   - Input validation on all record data
-   - Special characters are escaped
+   - Zone names, record names, types, values and SOA fields are parsed and validated per
+     record type (`web-manager/services/validation.py`); anything carrying a newline, a `$`
+     directive or a value that does not parse is refused before it reaches a zone file
+   - TXT data is quoted and escaped by the server
+   - Every change is checked with `named-checkzone` / `named-checkconf` before it is written,
+     and rolled back if BIND does not load it
 
 3. **Session Management**
-   - Sessions stored server-side
-   - HTTP-only, secure cookies in production
+   - Stateless JWTs with a server-side revocation list (see "API tokens")
+   - The web UI is served over plain HTTP until HTTPS is configured: until then passwords and
+     tokens cross the network unencrypted
 
 ## Compliance
 

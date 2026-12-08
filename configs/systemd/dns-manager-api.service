@@ -15,7 +15,13 @@ WorkingDirectory=/opt/dns-manager
 # Environment
 Environment="PATH=/opt/dns-manager/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
 Environment="FLASK_ENV=production"
-Environment="FLASK_SECRET_KEY={{SECRET_KEY}}"
+# Secrets (FLASK_SECRET_KEY) come from the 0600 .env, never from this unit:
+# unit files are world-readable and so is `systemctl show`.
+EnvironmentFile=/opt/dns-manager/.env
+
+# Database, logs and backups are created private to the service user. Zone
+# files are chmod'ed 0644 explicitly, because named has to read them.
+UMask=0077
 
 # Start command - Gunicorn with 4 workers
 ExecStart=/opt/dns-manager/venv/bin/gunicorn \
@@ -42,6 +48,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 ReadWritePaths=/opt/dns-manager/data /opt/dns-manager/backups /var/log/dns-manager /var/lib/bind/zones /etc/bind
 
 # Logging

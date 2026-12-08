@@ -8,6 +8,10 @@ from models import AuditLog, User
 
 dashboard_api = Blueprint('dashboard_api', __name__, url_prefix='/api/dashboard')
 
+SENSITIVE_AUDIT_ACTIONS = frozenset({
+    'login_failed', 'sso_login_failed', 'account_locked', 'password_reset',
+})
+
 
 @dashboard_api.route('/stats', methods=['GET'])
 @token_required
@@ -74,7 +78,21 @@ def get_activity(current_user):
     """Get recent activity from audit logs"""
     logs = AuditLog.get_recent(limit=50)
 
-    activity = [log.to_dict() for log in logs]
+    if current_user.is_admin():
+        activity = [log.to_dict() for log in logs]
+    else:
+        # Non-admins see what happened, not the details: before/after values
+        # carry user e-mails and roles, addresses identify people, and the
+        # "user name" of a failed login is quite often a mistyped password.
+        activity = []
+        for log in logs:
+            if log.action in SENSITIVE_AUDIT_ACTIONS:
+                continue
+            entry = log.to_dict()
+            entry['old_value'] = None
+            entry['new_value'] = None
+            entry['ip_address'] = None
+            activity.append(entry)
 
     return jsonify({'activity': activity})
 

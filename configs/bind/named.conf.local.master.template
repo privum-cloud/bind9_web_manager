@@ -19,7 +19,7 @@ acl "trusted" {
 // ACL for slave servers (dynamically managed by DNS Manager)
 acl "slaves" {
     // Slave IPs will be added here by DNS Manager
-    // Example: 192.168.1.11;
+    // Example: 192.0.2.11;
 };
 
 // ============================================

@@ -1,6 +1,6 @@
 ; ============================================
 ; PRIVUM DNS Manager - Example Zone File
-; Zone: privum.local
+; Zone: example.com
 ; ============================================
 ; This is an example zone file demonstrating the format
 ; used by PRIVUM DNS Manager. Replace IPs with your actual
@@ -11,7 +11,7 @@
 
 $TTL 86400
 
-@       IN      SOA     ns1.privum.local. admin.privum.local. (
+@       IN      SOA     ns1.example.com. admin.example.com. (
                         2024010101      ; Serial (YYYYMMDDNN)
                         3600            ; Refresh (1 hour)
                         1800            ; Retry (30 minutes)
@@ -20,28 +20,28 @@ $TTL 86400
                         )
 
 ; Name Servers
-        IN      NS      ns1.privum.local.
-        IN      NS      ns2.privum.local.
+        IN      NS      ns1.example.com.
+        IN      NS      ns2.example.com.
 
 ; Mail Servers
-        IN      MX      10      mail.privum.local.
+        IN      MX      10      mail.example.com.
 
 ; A Records - DNS Servers
-ns1     IN      A       192.168.1.67    ; Master DNS
-ns2     IN      A       192.168.1.224   ; Slave DNS
+ns1     IN      A       192.0.2.10     ; Master DNS
+ns2     IN      A       192.0.2.11    ; Slave DNS
 
 ; A Records - Services
-mail    IN      A       192.168.1.100
-www     IN      A       192.168.1.101
-api     IN      A       192.168.1.102
+mail    IN      A       192.0.2.20
+www     IN      A       192.0.2.21
+api     IN      A       192.0.2.22
 
 ; CNAME Records
-webmail IN      CNAME   mail.privum.local.
-ftp     IN      CNAME   www.privum.local.
+webmail IN      CNAME   mail.example.com.
+ftp     IN      CNAME   www.example.com.
 
 ; TXT Records
 @       IN      TXT     "v=spf1 mx a ~all"
-_dmarc  IN      TXT     "v=DMARC1; p=none; rua=mailto:admin@privum.local"
+_dmarc  IN      TXT     "v=DMARC1; p=none; rua=mailto:admin@example.com"
 
 ; ============================================
 ; Notes:

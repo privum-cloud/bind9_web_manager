@@ -22,8 +22,8 @@ export function ChangePasswordModal({ onSuccess }: ChangePasswordModalProps) {
     e.preventDefault()
     setError('')
 
-    if (newPassword.length < 6) {
-      setError('New password must be at least 6 characters')
+    if (newPassword.length < 12) {
+      setError('New password must be at least 12 characters')
       return
     }
 
@@ -97,12 +97,12 @@ export function ChangePasswordModal({ onSuccess }: ChangePasswordModalProps) {
                 <Input
                   id="newPassword"
                   type="password"
-                  placeholder="Enter new password (min. 6 characters)"
+                  placeholder="Enter new password (min. 12 characters)"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   className="pl-9"
                   required
-                  minLength={6}
+                  minLength={12}
                 />
               </div>
             </div>

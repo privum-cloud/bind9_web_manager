@@ -7,6 +7,7 @@ Copyright (C) 2024-2026 PRIVUM
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 import os
+import secrets
 
 from dotenv import load_dotenv
 load_dotenv()  # Load .env before any other imports
@@ -15,8 +16,9 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from config import get_config
+from config import get_config, is_production, validate_secret_key
 from models import init_db
 
 # Rate limiter instance (initialized in create_app)
@@ -32,12 +34,43 @@ def create_app():
     # Load configuration
     app.config.from_object(get_config())
 
+    # The signing key of every API token. A missing, short or well-known value
+    # lets anyone mint an administrator token, so production refuses to start
+    # without a real one. Development gets a random key per process instead
+    # (sessions end when it restarts).
+    if not validate_secret_key(app.config.get('SECRET_KEY')):
+        if is_production():
+            raise RuntimeError(
+                'FLASK_SECRET_KEY is missing or insecure. Set it to at least 32 '
+                'random characters, e.g. '
+                'python3 -c "import secrets; print(secrets.token_hex(32))"'
+            )
+        app.logger.warning(
+            'FLASK_SECRET_KEY is not set: using a random key for this process.'
+        )
+        app.config['SECRET_KEY'] = secrets.token_hex(32)
+
+    # Request bodies are small JSON documents.
+    app.config.setdefault('MAX_CONTENT_LENGTH', 1024 * 1024)
+
+    # The API sits behind nginx on loopback, so without this every client is
+    # 127.0.0.1: one shared rate-limit bucket for the whole install, and an
+    # audit log that never shows who did what. Exactly one proxy hop is
+    # trusted -- the address nginx appends -- so a client-sent X-Forwarded-For
+    # cannot choose its own address. Set TRUSTED_PROXY_HOPS=0 when the API is
+    # exposed without a reverse proxy.
+    proxy_hops = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
+    if proxy_hops > 0:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=proxy_hops)
+
     # Initialize database
     init_db(app)
 
     # Initialize Rate Limiter
-    # Protege contra brute-force e DDoS
-    # Usa memcached-style storage em arquivo para funcionar com múltiplos workers
+    # Protege contra brute-force e DDoS. memory:// keeps a separate counter in
+    # each gunicorn worker (limits are effectively x4); set
+    # RATELIMIT_STORAGE_URI=redis://... for limits shared by all workers. The
+    # per-account lockout (models/security.py) is in the database and exact.
     storage_uri = os.environ.get('RATELIMIT_STORAGE_URI', 'memory://')
 
     limiter = Limiter(
@@ -60,23 +93,28 @@ def create_app():
             'retry_after': e.get_response().headers.get('Retry-After', 60)
         }), 429
 
-    # Enable CORS for React frontend
-    # Configure allowed origins via CORS_ORIGINS env variable (comma-separated)
+    # CORS. The SPA is served by the same nginx as the API, so a production
+    # install needs none: it is enabled only for origins listed in CORS_ORIGINS
+    # (comma-separated), or for the local dev servers outside production.
+    # Authentication is a bearer header, never a cookie, so credentials are
+    # not allowed cross-origin.
     cors_origins_env = os.environ.get('CORS_ORIGINS', '')
     if cors_origins_env:
-        cors_origins = [origin.strip() for origin in cors_origins_env.split(',')]
-    else:
-        # Default development origins (no wildcard for security)
+        cors_origins = [origin.strip() for origin in cors_origins_env.split(',') if origin.strip()]
+    elif not is_production():
         cors_origins = ["http://localhost:3000", "http://localhost:5173", "http://localhost:8080"]
+    else:
+        cors_origins = []
 
-    CORS(app, resources={
-        r"/api/*": {
-            "origins": cors_origins,
-            "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-            "allow_headers": ["Content-Type", "Authorization"],
-            "supports_credentials": True
-        }
-    })
+    if cors_origins:
+        CORS(app, resources={
+            r"/api/*": {
+                "origins": cors_origins,
+                "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                "allow_headers": ["Content-Type", "Authorization"],
+                "supports_credentials": False
+            }
+        })
 
     # Register API blueprints
     from api.auth import auth_api
@@ -95,15 +133,30 @@ def create_app():
     app.register_blueprint(settings_api)
     app.register_blueprint(slaves_api)
 
-    # Apply specific rate limits to critical endpoints
-    # Login: 5 attempts per minute (anti brute-force)
-    limiter.limit("5 per minute")(app.view_functions['auth_api.login'])
+    # Apply specific rate limits to critical endpoints. limiter.limit() returns
+    # a wrapped view; it has to be put back into view_functions, otherwise the
+    # endpoint ends up with no limit at all (not even the default one).
+    def apply_limit(endpoint, limit):
+        app.view_functions[endpoint] = limiter.limit(limit)(app.view_functions[endpoint])
+
+    # Login and the other password/code checks: anti brute-force
+    apply_limit('auth_api.login', "5 per minute")
+    apply_limit('auth_api.change_password', "5 per minute")
+    apply_limit('auth_api.verify_2fa', "5 per minute")
+    apply_limit('auth_api.disable_2fa', "5 per minute")
+    apply_limit('auth_api.regenerate_backup_codes', "5 per minute")
+    apply_limit('auth_api.sso_callback', "10 per minute")
+
+    # Slave enrollment: the token is the only credential
+    apply_limit('slaves_api.get_slave_config', "10 per minute")
+    apply_limit('slaves_api.register_slave', "10 per minute")
+    apply_limit('slaves_api.slave_heartbeat', "30 per minute")
 
     # Backup run: 5 per hour (resource intensive)
-    limiter.limit("5 per hour")(app.view_functions['backup_api.run_backup'])
+    apply_limit('backup_api.run_backup', "5 per hour")
 
     # Zone creation: 10 per minute (prevent spam)
-    limiter.limit("10 per minute")(app.view_functions['zones_api.create_zone'])
+    apply_limit('zones_api.create_zone', "10 per minute")
 
     # Health check endpoint (always returns 200 for Docker)
     @app.route('/health')
@@ -123,10 +176,10 @@ def create_app():
             if not status['dns_master']:
                 status['status'] = 'degraded'
         except Exception as e:
+            app.logger.error(f"Health check failed: {e}")
             status = {
                 'status': 'degraded',
-                'service': 'dns-web-manager-api',
-                'error': str(e)
+                'service': 'dns-web-manager-api'
             }
 
         # Always return 200 for Docker health check
@@ -172,12 +225,18 @@ app = create_app()
 
 
 if __name__ == '__main__':
+    # Development server. Loopback only: Werkzeug's debugger executes code for
+    # whoever can reach it, so it is opt-in (FLASK_DEBUG=1) and never bound to
+    # the network unless DEV_HOST says so.
+    host = os.environ.get('DEV_HOST', '127.0.0.1')
+    debug = os.environ.get('FLASK_DEBUG', '0') == '1'
+
     print("=" * 50)
     print("PRIVUM DNS Manager API Server v2.0.0")
     print("=" * 50)
     print(f"Zones path: {app.config['ZONES_PATH']}")
     print(f"DNS Master: {app.config['DNS_MASTER_HOST']}")
-    print(f"Running on: http://0.0.0.0:5000")
+    print(f"Running on: http://{host}:5000")
     print("=" * 50)
 
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host=host, port=5000, debug=debug)

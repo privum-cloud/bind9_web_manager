@@ -29,10 +29,6 @@ export default function SSOCallback() {
         const params = new URLSearchParams(hash || search)
 
         const code = params.get('code')
-        const sessionState = params.get('session_state')
-
-        console.log('SSO Callback - code:', code ? 'present' : 'missing')
-        console.log('SSO Callback - session_state:', sessionState)
 
         if (!code) {
           throw new Error('No authorization code received from Keycloak')

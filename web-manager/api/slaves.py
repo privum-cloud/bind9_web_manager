@@ -2,27 +2,96 @@
 Slaves API - DNS Slave server management endpoints
 """
 from flask import Blueprint, request, jsonify, current_app
+import hmac
+import ipaddress
 import os
 import re
-import subprocess
 
 from models import Slave, SlaveToken, audit_log
 from api.auth import token_required, admin_required
+from services.validation import (
+    is_valid_hostname,
+    named_conf_lock,
+    normalize_ip,
+    write_named_conf_checked,
+)
 
 slaves_api = Blueprint('slaves_api', __name__, url_prefix='/api/slaves')
 
 
 # ============================================
-# Public endpoints (for slave registration)
+# Slave-facing endpoints (no user session)
 # ============================================
+
+HOSTNAME_MAX = 255
+
+
+def _presented_enrollment_token():
+    """Enrollment token from the request.
+
+    Preferred: the X-Slave-Token header or the JSON body. The query string is
+    still read so that slaves installed with an older installer can enroll, but
+    it is the worst place for a secret -- it lands in the nginx and gunicorn
+    access logs.
+    """
+    value = request.headers.get('X-Slave-Token')
+    if value:
+        return value.strip()
+    body = request.get_json(silent=True)
+    if isinstance(body, dict) and isinstance(body.get('token'), str):
+        return body['token'].strip()
+    value = request.args.get('token')
+    if value:
+        current_app.logger.warning(
+            'Enrollment token received in the query string from %s; '
+            'update the slave installer so it is sent as a header.',
+            request.remote_addr,
+        )
+        return value.strip()
+    return None
+
+
+def _agent_token():
+    path = current_app.config.get(
+        'SLAVE_AGENT_TOKEN_PATH', '/opt/dns-manager/slave-agent.token'
+    )
+    try:
+        with open(path, 'r') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def _request_is_from_slave():
+    """True for a caller that is a known slave: either it presents the
+    slave-agent bearer token, or it connects from a registered active slave."""
+    auth = request.headers.get('Authorization', '')
+    agent_token = _agent_token()
+    if agent_token and auth.startswith('Bearer '):
+        presented = auth[len('Bearer '):].strip()
+        if hmac.compare_digest(presented.encode(), agent_token.encode()):
+            return True
+    peer = normalize_ip(request.remote_addr or '')
+    if peer is None:
+        return False
+    if ipaddress.ip_address(peer).is_loopback:
+        return True
+    slave = Slave.get_by_ip(peer)
+    return slave is not None and slave.status == 'active'
+
 
 @slaves_api.route('/zones', methods=['GET'])
 def get_zones_for_sync():
     """
-    Get list of zones for slave synchronization.
-    Public endpoint - only returns zone names and types.
-    Used by slave sync script.
+    Zone list a slave reconciles against (names and file names, no records).
+
+    Not behind a user session -- the slave agent calls it -- but not public
+    either: the list is the full inventory of internal zone names, so only a
+    known slave gets it.
     """
+    if not _request_is_from_slave():
+        return jsonify({'error': 'Unauthorized'}), 401
+
     from services.dns_service import DNSService
     dns = DNSService()
     zones = dns.list_zones()
@@ -39,38 +108,34 @@ def get_zones_for_sync():
     })
 
 
-@slaves_api.route('/config', methods=['GET'])
+@slaves_api.route('/config', methods=['GET', 'POST'])
 def get_slave_config():
     """
-    Get configuration for slave installation.
-    Requires valid integration token.
-    Called by install-slave.sh script.
+    Configuration for a slave installation, gated by an enrollment token.
+
+    The token is pinned to the first address that presents it, so a token that
+    leaks afterwards (a log, a process list, the wire) cannot be replayed from
+    another host to collect the slave-agent secret.
     """
-    token_value = request.args.get('token')
+    token_value = _presented_enrollment_token()
 
     if not token_value:
         return jsonify({'error': 'Token required'}), 401
 
-    # Validate token
     token = SlaveToken.get_by_token(token_value)
 
-    if not token:
-        return jsonify({'error': 'Invalid token'}), 401
+    # One message for every failure: the caller must not learn whether a token
+    # exists, has expired or has been used.
+    if not token or not token.is_valid():
+        return jsonify({'error': 'Invalid or expired token'}), 401
 
-    if not token.is_valid():
-        return jsonify({'error': 'Token expired or already used'}), 401
-
-    # Get RNDC key content
-    rndc_key_path = current_app.config.get('RNDC_KEY_PATH', '/etc/bind/rndc.key')
-    rndc_key_content = ''
-
-    try:
-        if os.path.exists(rndc_key_path):
-            with open(rndc_key_path, 'r') as f:
-                rndc_key_content = f.read()
-    except Exception as e:
-        current_app.logger.error(f"Error reading RNDC key: {e}")
-        return jsonify({'error': 'Could not read RNDC key'}), 500
+    peer = normalize_ip(request.remote_addr or '')
+    if not token.bind_to_ip(peer):
+        current_app.logger.warning(
+            'Enrollment token %s presented from %s but it is pinned to another address',
+            token.id, request.remote_addr,
+        )
+        return jsonify({'error': 'Invalid or expired token'}), 401
 
     # Get list of zones for slave configuration
     from services.dns_service import DNSService
@@ -80,28 +145,16 @@ def get_slave_config():
     # Get master IP (for slave configuration)
     master_ip = request.host.split(':')[0]  # Get hostname/IP from request
 
-    # Read shared slave-agent token so the slave can authenticate push
-    # requests from the master (and vice-versa). Generated by install.sh
-    # on master install; same secret across all slaves.
-    agent_token = ''
-    agent_token_path = current_app.config.get(
-        'SLAVE_AGENT_TOKEN_PATH', '/opt/dns-manager/slave-agent.token'
-    )
-    try:
-        if os.path.exists(agent_token_path):
-            with open(agent_token_path, 'r') as f:
-                agent_token = f.read().strip()
-    except Exception as e:
-        current_app.logger.warning(f"Could not read slave-agent token: {e}")
-
-    # Return configuration
+    # The master's RNDC key is deliberately NOT part of this response. A slave
+    # only ever talks to its own named over loopback and generates its own key;
+    # shipping the master's key handed remote control of the master's named to
+    # every slave and to anyone who could read the enrollment exchange.
     return jsonify({
-        'rndc_key': rndc_key_content,
         'master_ip': master_ip,
         'zones': [{'name': z['name'], 'file': z['file']} for z in zones],
         'bind_config_dir': current_app.config.get('BIND_CONFIG_DIR', '/etc/bind'),
         'zones_path': current_app.config.get('ZONES_PATH', '/var/lib/bind/zones'),
-        'slave_agent_token': agent_token,
+        'slave_agent_token': _agent_token(),
     })
 
 
@@ -109,28 +162,51 @@ def get_slave_config():
 def register_slave():
     """
     Register a new slave server.
-    Called by install-slave.sh after successful configuration.
+    Called by the installer after the slave's BIND is configured.
     """
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
-    if not data:
+    if not isinstance(data, dict):
         return jsonify({'error': 'No data provided'}), 400
 
-    token_value = data.get('token')
-    slave_ip = data.get('ip_address') or request.remote_addr
-    hostname = data.get('hostname')
-
+    token_value = _presented_enrollment_token()
     if not token_value:
         return jsonify({'error': 'Token required'}), 401
 
-    # Validate token
+    # The address is written into named.conf.local (ACL, also-notify) and used
+    # to build the push URL. It is the address the request came from: that is
+    # the one the slave's zone transfers will come from too. A different
+    # address in the body is refused, because otherwise one enrollment token
+    # could open zone transfers (and the agent token push) to any host.
+    peer = normalize_ip(request.remote_addr or '')
+    if peer is None or ipaddress.ip_address(peer).is_unspecified:
+        return jsonify({'error': 'Could not determine slave address'}), 400
+    claimed = data.get('ip_address')
+    if claimed:
+        if normalize_ip(claimed) != peer:
+            current_app.logger.warning(
+                'Slave registration from %s claimed address %r; refused', peer, str(claimed)[:64]
+            )
+            return jsonify({
+                'error': 'Register from the address the slave uses to reach the master',
+                'connection_address': peer,
+            }), 400
+    slave_ip = peer
+
+    hostname = data.get('hostname')
+    if hostname is not None:
+        if not isinstance(hostname, str) or not is_valid_hostname(hostname):
+            return jsonify({'error': 'Invalid hostname'}), 400
+        hostname = hostname[:HOSTNAME_MAX]
+
     token = SlaveToken.get_by_token(token_value)
+    if not token or not token.is_valid() or not token.bound_ip_matches(peer):
+        return jsonify({'error': 'Invalid or expired token'}), 401
 
-    if not token:
-        return jsonify({'error': 'Invalid token'}), 401
-
-    if not token.is_valid():
-        return jsonify({'error': 'Token expired or already used'}), 401
+    # Consume the token first, atomically: with several workers a
+    # check-then-act let one token register several slaves in parallel.
+    if not token.consume(slave_ip):
+        return jsonify({'error': 'Invalid or expired token'}), 401
 
     # Check if slave already exists
     existing = Slave.get_by_ip(slave_ip)
@@ -145,11 +221,8 @@ def register_slave():
         slave = Slave.create(
             ip_address=slave_ip,
             hostname=hostname,
-            notes=f'Registered via token {token.token[:8]}...'
+            notes=f'Registered via enrollment token #{token.id}'
         )
-
-    # Mark token as used
-    token.mark_used(slave_ip)
 
     # Update BIND configuration to allow transfer to this slave
     update_result = update_bind_slave_config()
@@ -172,11 +245,20 @@ def register_slave():
 def slave_heartbeat():
     """
     Heartbeat endpoint for slaves to report status.
-    """
-    data = request.get_json() or {}
-    slave_ip = data.get('ip_address') or request.remote_addr
 
-    slave = Slave.get_by_ip(slave_ip)
+    The slave is identified by where the request comes from, not by what the
+    body claims: otherwise anyone could keep a dead slave looking alive.
+    """
+    data = request.get_json(silent=True) or {}
+    peer = normalize_ip(request.remote_addr or '')
+
+    slave = Slave.get_by_ip(peer) if peer else None
+
+    if not slave and _request_is_from_slave():
+        # A slave behind NAT, or one reporting for a secondary address: it has
+        # proven itself with the agent token, so the claimed address is taken.
+        claimed = normalize_ip(data.get('ip_address') or '')
+        slave = Slave.get_by_ip(claimed) if claimed else None
 
     if not slave:
         return jsonify({'error': 'Slave not registered'}), 404
@@ -187,10 +269,7 @@ def slave_heartbeat():
     if data.get('last_sync'):
         slave.update_last_sync()
 
-    return jsonify({
-        'status': 'ok',
-        'slave': slave.to_dict()
-    })
+    return jsonify({'status': 'ok'})
 
 
 # ============================================
@@ -258,7 +337,7 @@ def update_slave_status(current_user, slave_id):
     if not slave:
         return jsonify({'error': 'Slave not found'}), 404
 
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     new_status = data.get('status')
 
     if new_status not in ['active', 'inactive', 'pending', 'error']:
@@ -292,9 +371,7 @@ def update_slave_status(current_user, slave_id):
 @admin_required
 def list_tokens(current_user):
     """List all active integration tokens"""
-    # Cleanup expired tokens first
-    SlaveToken.cleanup_expired()
-
+    # Read-only: expired tokens are purged when a new one is generated.
     tokens = SlaveToken.get_active()
     return jsonify({
         'tokens': [t.to_dict() for t in tokens],
@@ -307,12 +384,17 @@ def list_tokens(current_user):
 @admin_required
 def generate_token(current_user):
     """Generate a new integration token"""
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     expiry_minutes = data.get('expiry_minutes',
         current_app.config.get('SLAVE_TOKEN_EXPIRY_MINUTES', 60))
 
-    # Limit expiry to max 24 hours (1440 minutes)
-    expiry_minutes = min(expiry_minutes, 1440)
+    if isinstance(expiry_minutes, bool) or not isinstance(expiry_minutes, int):
+        return jsonify({'error': 'expiry_minutes must be an integer'}), 400
+
+    # Between one minute and 24 hours (1440 minutes)
+    expiry_minutes = max(1, min(expiry_minutes, 1440))
+
+    SlaveToken.cleanup_expired()
 
     token = SlaveToken.generate(
         user_id=current_user.id,
@@ -322,17 +404,23 @@ def generate_token(current_user):
     audit_log(
         'slave_token_generated',
         'slave_token',
-        token.token[:8],
+        str(token.id),
         new_value={'expiry_minutes': expiry_minutes},
         user=current_user
     )
 
-    # Build the installation command
-    master_url = request.host_url.rstrip('/')
-    install_command = f"curl -sSL {master_url}/install-slave.sh | sudo bash -s -- --master={request.host.split(':')[0]} --token={token.token}"
+    # The token value is returned here and never again: only its hash is stored.
+    token_data = token.to_dict()
+    token_data['token'] = token.plaintext
+
+    master_ip = current_app.config.get('DNS_MASTER_IP') or request.host.split(':')[0]
+    install_command = (
+        'curl -fsSL https://get.privum.cloud/dns | sudo bash -s -- --slave '
+        f'--master-ip={master_ip} --token={token.plaintext}'
+    )
 
     return jsonify({
-        'token': token.to_dict(),
+        'token': token_data,
         'install_command': install_command
     })
 
@@ -354,7 +442,7 @@ def revoke_token(current_user, token_id):
     audit_log(
         'slave_token_revoked',
         'slave_token',
-        token.token[:8],
+        str(token_id),
         user=current_user
     )
 
@@ -373,76 +461,81 @@ def update_bind_slave_config():
     Returns True if successful, error message otherwise.
     """
     try:
-        # Get all active slave IPs
-        active_slaves = Slave.get_active()
-        slave_ips = [s.ip_address for s in active_slaves]
+        # Only bare IP literals reach the config. Rows are validated on the way
+        # in, but the file is rebuilt from the database on every change, so a
+        # bad row from an older version must not be re-emitted forever.
+        slave_ips = []
+        for slave in Slave.get_active():
+            ip = normalize_ip(slave.ip_address)
+            if ip is None:
+                current_app.logger.error(
+                    'Slave #%s has an invalid address and was left out of the '
+                    'BIND config', slave.id
+                )
+                continue
+            slave_ips.append(ip)
 
-        if not slave_ips:
-            slave_ips = ['none']
-
-        # Read current named.conf.local
         named_conf_local = current_app.config.get('NAMED_CONF_LOCAL')
 
-        if not os.path.exists(named_conf_local):
+        if not named_conf_local or not os.path.exists(named_conf_local):
             return "Named config not found"
 
-        with open(named_conf_local, 'r') as f:
-            content = f.read()
+        with named_conf_lock(named_conf_local):
+            with open(named_conf_local, 'r') as f:
+                content = f.read()
 
-        # Update or add slaves ACL
-        slaves_acl = 'acl "slaves" {\n'
-        for ip in slave_ips:
-            if ip != 'none':
+            # Update or add slaves ACL
+            slaves_acl = 'acl "slaves" {\n'
+            for ip in slave_ips:
                 slaves_acl += f'    {ip};\n'
-        slaves_acl += '};\n'
+            slaves_acl += '};'
 
-        # Check if ACL exists
-        acl_pattern = r'acl\s+"slaves"\s*\{[^}]*\};'
+            acl_pattern = r'acl\s+"slaves"\s*\{[^}]*\};'
 
-        if re.search(acl_pattern, content):
-            # Update existing ACL
-            content = re.sub(acl_pattern, slaves_acl.strip(), content)
-        else:
-            # Add ACL at the beginning
-            content = slaves_acl + '\n' + content
+            # Replacements go through a function so that nothing in the new
+            # text is read as a regex group reference.
+            if re.search(acl_pattern, content):
+                content = re.sub(acl_pattern, lambda m: slaves_acl, content)
+            else:
+                content = slaves_acl + '\n\n' + content
 
-        # Update allow-transfer in zone blocks
-        # Pattern: allow-transfer { ... };
-        transfer_pattern = r'allow-transfer\s*\{[^}]*\}'
-
-        if slave_ips and slave_ips[0] != 'none':
-            new_transfer = 'allow-transfer { slaves; }'
-        else:
-            new_transfer = 'allow-transfer { none; }'
-
-        content = re.sub(transfer_pattern, new_transfer, content)
-
-        # Keep also-notify in sync with the registered slaves. notify yes alone
-        # is not enough: BIND takes the NOTIFY targets from the zone's NS RRset
-        # minus the SOA MNAME, and our zones have a single NS which is that
-        # MNAME, so nothing would ever be notified and slaves would only
-        # converge on SOA refresh. Addresses only -- an ACL name is not accepted
-        # here, which is why the "slaves" ACL above cannot be reused.
-        if slave_ips and slave_ips[0] != 'none':
-            new_also_notify = 'also-notify { %s }' % ' '.join('%s;' % ip for ip in slave_ips)
-        else:
-            new_also_notify = 'also-notify { }'
-
-        also_notify_pattern = r'also-notify\s*\{[^}]*\}'
-
-        if re.search(also_notify_pattern, content):
-            content = re.sub(also_notify_pattern, new_also_notify, content)
-        else:
-            # Not there yet: add it to each zone block, after its allow-transfer.
-            content = re.sub(
-                r'(allow-transfer\s*\{[^}]*\};)',
-                lambda m: '%s\n    %s;' % (m.group(1), new_also_notify),
-                content
+            # Update allow-transfer in zone blocks
+            transfer_pattern = r'allow-transfer\s*\{[^}]*\}'
+            new_transfer = (
+                'allow-transfer { slaves; }' if slave_ips
+                else 'allow-transfer { none; }'
             )
+            content = re.sub(transfer_pattern, lambda m: new_transfer, content)
 
-        # Write updated config
-        with open(named_conf_local, 'w') as f:
-            f.write(content)
+            # Keep also-notify in sync with the registered slaves. notify yes
+            # alone is not enough: BIND takes the NOTIFY targets from the zone's
+            # NS RRset minus the SOA MNAME, and our zones have a single NS which
+            # is that MNAME, so nothing would ever be notified and slaves would
+            # only converge on SOA refresh. Addresses only -- an ACL name is not
+            # accepted here, which is why the "slaves" ACL above cannot be reused.
+            if slave_ips:
+                new_also_notify = 'also-notify { %s }' % ' '.join('%s;' % ip for ip in slave_ips)
+            else:
+                new_also_notify = 'also-notify { }'
+
+            also_notify_pattern = r'also-notify\s*\{[^}]*\}'
+
+            if re.search(also_notify_pattern, content):
+                content = re.sub(also_notify_pattern, lambda m: new_also_notify, content)
+            else:
+                # Not there yet: add it to each zone block, after its allow-transfer.
+                content = re.sub(
+                    r'(allow-transfer\s*\{[^}]*\};)',
+                    lambda m: '%s\n    %s;' % (m.group(1), new_also_notify),
+                    content
+                )
+
+            ok, message = write_named_conf_checked(named_conf_local, content)
+            if not ok:
+                current_app.logger.error(
+                    'named-checkconf rejected the slave config update: %s', message
+                )
+                return 'BIND configuration rejected; nothing was changed'
 
         # Reload BIND
         from services.dns_service import DNSService
@@ -451,25 +544,9 @@ def update_bind_slave_config():
 
         if success:
             return True
-        else:
-            return f"Config updated but reload failed: {msg}"
+        current_app.logger.error('Slave config written but reload failed: %s', msg)
+        return 'Config updated but reload failed'
 
     except Exception as e:
         current_app.logger.error(f"Error updating BIND config: {e}")
-        return str(e)
-
-
-def check_slave_connectivity(ip_address):
-    """
-    Check if we can connect to a slave's DNS port.
-    """
-    try:
-        result = subprocess.run(
-            ['dig', '+short', '+time=2', f'@{ip_address}', 'version.bind', 'chaos', 'txt'],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+        return 'Internal error updating BIND configuration'

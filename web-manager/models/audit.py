@@ -73,7 +73,8 @@ class AuditLog(db.Model):
             username=user.username if user and hasattr(user, 'username') else 'system',
             action=action,
             target_type=target_type,
-            target_name=str(target_name),
+            # Often attacker-supplied (the user name of a failed login).
+            target_name=str(target_name)[:255],
             old_value=old_value,
             new_value=new_value,
             ip_address=ip_address,

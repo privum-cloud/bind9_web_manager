@@ -6,9 +6,48 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime
+from functools import wraps
 from typing import Dict, List, Optional, Tuple
 from flask import current_app
+
+from services.validation import (
+    ValidationError,
+    is_valid_zone_name,
+    named_conf_lock,
+    normalize_ip,
+    normalize_record,
+    normalize_record_name,
+    normalize_record_type,
+    normalize_soa_name,
+    normalize_soa_rname,
+    normalize_zone_name,
+    to_int,
+    write_named_conf_checked,
+)
+
+# A resource record line: owner [ttl] [IN] type rdata
+RECORD_LINE_RE = re.compile(r'^(\S+)\s+(?:(\d+)\s+)?(?:IN\s+)?(\w+)\s+(.+)$')
+
+
+def _serialized(method):
+    """Run a mutating DNSService method under the config lock.
+
+    Every mutation is a read-modify-write of a zone file or of
+    named.conf.local, and gunicorn runs several workers: without this, two
+    concurrent edits read the same state and the second write silently drops
+    the first one (and re-uses its serial, so slaves never see it).
+    Validation failures surface as (False, message) like every other error.
+    """
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            with named_conf_lock(self.named_conf_local):
+                return method(self, *args, **kwargs)
+        except ValidationError as exc:
+            return False, str(exc)
+    return wrapper
 
 
 class DNSService:
@@ -129,11 +168,21 @@ class DNSService:
 
     def reload_zone(self, zone_name: str) -> Tuple[bool, str]:
         """Reload a specific zone"""
+        if not is_valid_zone_name(zone_name):
+            return False, "Invalid zone name"
         return self._run_rndc('reload', zone_name)
 
     def reload_all(self) -> Tuple[bool, str]:
         """Reload all zones"""
         return self._run_rndc('reload')
+
+    @staticmethod
+    def declared_master_zones(content: str) -> List[Tuple[str, str]]:
+        """(zone name, file) of every master zone declared in a named.conf.local text."""
+        # Remove single-line comments before parsing
+        content_no_comments = re.sub(r'//.*$', '', content, flags=re.MULTILINE)
+        zone_pattern = r'zone\s+"([^"]+)"\s*\{[^}]*?type\s+master[^}]*?file\s+"([^"]+)"'
+        return re.findall(zone_pattern, content_no_comments, re.DOTALL | re.IGNORECASE)
 
     def get_zones(self) -> Dict[str, dict]:
         """Get all zones from named.conf.local"""
@@ -143,14 +192,7 @@ class DNSService:
                 with open(self.named_conf_local, 'r') as f:
                     content = f.read()
 
-                # Remove single-line comments before parsing
-                content_no_comments = re.sub(r'//.*$', '', content, flags=re.MULTILINE)
-
-                # Parse zones using regex
-                zone_pattern = r'zone\s+"([^"]+)"\s*\{[^}]*?type\s+master[^}]*?file\s+"([^"]+)"'
-                matches = re.findall(zone_pattern, content_no_comments, re.DOTALL | re.IGNORECASE)
-
-                for zone_name, zone_file in matches:
+                for zone_name, zone_file in self.declared_master_zones(content):
                     # Get the filename from the path
                     if zone_file.startswith('/'):
                         file_path = zone_file
@@ -209,13 +251,21 @@ class DNSService:
 
     def validate_zone(self, zone_name: str, content: str) -> Tuple[bool, str]:
         """Validate zone content using named-checkzone"""
-        # Write to temp file
-        temp_file = f'/tmp/zone-check-{zone_name}.tmp'
+        if not is_valid_zone_name(zone_name):
+            return False, "Invalid zone name"
+
+        named_checkzone_path = shutil.which('named-checkzone')
+        if not named_checkzone_path:
+            return False, "named-checkzone is not installed"
+
+        # A private, unpredictable temp file: a name derived from the zone was
+        # shared by concurrent requests, so one request's content could be
+        # validated in place of another's.
+        fd, temp_file = tempfile.mkstemp(prefix='zone-check-', suffix='.tmp')
         try:
-            with open(temp_file, 'w') as f:
+            with os.fdopen(fd, 'w') as f:
                 f.write(content)
 
-            named_checkzone_path = shutil.which('named-checkzone')
             result = subprocess.run(
                 [named_checkzone_path, zone_name, temp_file],
                 capture_output=True,
@@ -225,27 +275,40 @@ class DNSService:
 
             if result.returncode == 0 and 'OK' in result.stdout:
                 return True, "Zone is valid"
-            return False, result.stderr or result.stdout
+            output = (result.stderr or result.stdout).replace(temp_file, f'db.{zone_name}')
+            return False, output.strip()
 
+        except subprocess.TimeoutExpired:
+            return False, "Zone validation timed out"
         except Exception as e:
-            return False, str(e)
+            current_app.logger.error(f"Zone validation error for {zone_name}: {e}")
+            return False, "Zone validation could not be run"
         finally:
             if os.path.exists(temp_file):
                 os.remove(temp_file)
 
     def increment_serial(self, serial: int) -> int:
-        """Increment DNS serial (YYYYMMDDNN format)"""
-        today = datetime.now().strftime('%Y%m%d')
+        """Next DNS serial (YYYYMMDDNN format).
 
-        if str(serial).startswith(today):
-            # Same day, increment sequence
-            seq = int(str(serial)[-2:]) + 1
-            if seq > 99:
-                seq = 99  # Max 99 per day
-            return int(f"{today}{seq:02d}")
-        else:
-            # Different day, start at 01
-            return int(f"{today}01")
+        Always strictly greater than the current one: a serial that stops
+        rising (the old code capped at 99 changes a day) or goes backwards
+        (a serial dated in the future) means slaves stop picking up changes.
+        """
+        today_first = int(datetime.now().strftime('%Y%m%d') + '01')
+        return max(serial + 1, today_first)
+
+    def _write_zone_file(self, zone_path: str, content: str) -> None:
+        """Replace a zone file atomically, so named never loads half a file."""
+        directory = os.path.dirname(zone_path) or '.'
+        fd, temp_path = tempfile.mkstemp(prefix='.zone-', suffix='.tmp', dir=directory)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(content)
+            os.chmod(temp_path, 0o644)
+            os.replace(temp_path, zone_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
     def update_zone_content(self, zone_name: str, content: str) -> Tuple[bool, str]:
         """Update zone file content"""
@@ -262,7 +325,8 @@ class DNSService:
             new_serial = self.increment_serial(old_serial)
             content = content.replace(
                 serial_match.group(0),
-                f'{new_serial} ; Serial'
+                f'{new_serial} ; Serial',
+                1
             )
 
         # Validate before writing
@@ -271,74 +335,105 @@ class DNSService:
             return False, f"Validation failed: {msg}"
 
         try:
-            # Write zone file
-            with open(zone_path, 'w') as f:
-                f.write(content)
-
-            # Set permissions
-            os.chmod(zone_path, 0o644)
+            self._write_zone_file(zone_path, content)
 
             # Reload zone
             success, msg = self.reload_zone(zone_name)
             if not success:
-                return False, f"Zone updated but reload failed: {msg}"
+                current_app.logger.error(f"Reload of {zone_name} failed: {msg}")
+                return False, "Zone updated but reload failed"
 
             return True, "Zone updated successfully"
 
         except Exception as e:
-            return False, str(e)
+            current_app.logger.error(f"Error writing zone {zone_name}: {e}")
+            return False, "Could not write the zone file"
 
+    @staticmethod
+    def _format_record(name: str, record_type: str, value: str, ttl=None) -> str:
+        if ttl is None:
+            return f"{name:<16} IN  {record_type:<6} {value}"
+        return f"{name:<16} {ttl}  IN  {record_type:<6} {value}"
+
+    @staticmethod
+    def _same_rdata(left: str, right: str, record_type: str = '') -> bool:
+        """Whether two record data strings are the same data.
+
+        Domain names compare case-insensitively; text (TXT, CAA) does not: two
+        verification tokens that differ only in case are different records.
+        """
+        left, right = ' '.join(left.split()), ' '.join(right.split())
+        if record_type.upper() in ('TXT', 'CAA'):
+            return left == right
+        return left.lower() == right.lower()
+
+    @staticmethod
+    def _parse_record_line(line: str):
+        """(owner, type, rdata) of a resource record line, or None for
+        comments, directives, the SOA block and anything else."""
+        stripped = line.strip()
+        if not stripped or stripped.startswith(';') or stripped.startswith('$'):
+            return None
+        if 'SOA' in stripped:
+            return None
+        match = RECORD_LINE_RE.match(stripped)
+        if not match:
+            return None
+        return match.group(1), match.group(3), match.group(4).strip()
+
+    @_serialized
     def add_record(self, zone_name: str, hostname: str, record_type: str, value: str) -> Tuple[bool, str]:
         """Add a DNS record to zone"""
+        record = normalize_record({'name': hostname, 'type': record_type, 'value': value})
+
         content = self.get_zone_content(zone_name)
         if content is None:
             return False, f"Zone {zone_name} not found"
 
-        # Create new record line
-        new_record = f"{hostname:<16} IN  {record_type:<6} {value}\n"
+        new_record = self._format_record(record['name'], record['type'], record['value'])
 
         # Find position to insert (after last record of same type, or at end)
         lines = content.split('\n')
         insert_pos = len(lines) - 1
 
         for i in range(len(lines) - 1, -1, -1):
-            if f'IN  {record_type}' in lines[i] or 'IN A' in lines[i]:
+            if f"IN  {record['type']}" in lines[i] or 'IN A' in lines[i]:
                 insert_pos = i + 1
                 break
 
-        lines.insert(insert_pos, new_record.rstrip())
+        lines.insert(insert_pos, new_record)
         content = '\n'.join(lines)
 
         return self.update_zone_content(zone_name, content)
 
+    @_serialized
     def delete_record(self, zone_name: str, hostname: str, record_type: str, value: str = None) -> Tuple[bool, str]:
-        """Delete a DNS record from zone"""
+        """Delete a DNS record from zone.
+
+        Owner and type are compared for equality, never as substrings: asking
+        to delete "www" must not take "www2" (or, for a short name like "a",
+        every A record in the zone) with it. With `value` only the record with
+        that data goes; without it, every record of that owner and type.
+        """
+        hostname = normalize_record_name(hostname)
+        record_type = normalize_record_type(record_type)
+
         content = self.get_zone_content(zone_name)
         if content is None:
             return False, f"Zone {zone_name} not found"
 
-        lines = content.split('\n')
         new_lines = []
         removed = False
 
-        for line in lines:
-            # Normalize for comparison
-            normalized = ' '.join(line.split()).upper()
-
-            # Check if this line matches the record to delete
-            matches = False
-            if hostname.upper() in normalized and f"IN {record_type.upper()}" in normalized:
-                if value:
-                    # If value provided, match exactly
-                    if value.upper() in normalized:
-                        matches = True
-                else:
-                    # No value provided, match by name and type only
-                    matches = True
-
-            if matches and not line.strip().startswith(';'):
-                removed = True
-                continue  # Skip this line (delete)
+        for line in content.split('\n'):
+            parsed = self._parse_record_line(line)
+            if parsed:
+                owner, rtype, rdata = parsed
+                if (owner.lower() == hostname.lower()
+                        and rtype.upper() == record_type
+                        and (not value or self._same_rdata(rdata, value, rtype))):
+                    removed = True
+                    continue  # Skip this line (delete)
 
             new_lines.append(line)
 
@@ -358,24 +453,116 @@ class DNSService:
         addresses rather than an ACL name, so the "slaves" ACL cannot be reused.
         """
         from models import Slave
-        ips = [s.ip_address for s in Slave.get_active()]
+        # Bare IP literals only: this is written straight into named.conf.local.
+        ips = [ip for ip in (normalize_ip(s.ip_address) for s in Slave.get_active()) if ip]
         if not ips:
             return 'also-notify { };'
         return 'also-notify { %s };' % ' '.join('%s;' % ip for ip in ips)
 
+    def _zone_exists(self, zone_name: str) -> bool:
+        """Case-insensitive: BIND treats "Example.com" and "example.com" as the
+        same zone and refuses a config that declares both."""
+        return zone_name.lower() in {name.lower().rstrip('.') for name in self.get_zones()}
+
+    def _install_zone(self, zone_name: str, content: str) -> Tuple[bool, str]:
+        """Write a new zone file and declare it in named.conf.local.
+
+        The new named.conf.local is checked with named-checkconf before it
+        replaces the live one, and if named still refuses to load it the
+        previous config is put back -- a zone that cannot be loaded must not
+        leave named unable to reload or restart.
+        """
+        valid, msg = self.validate_zone(zone_name, content)
+        if not valid:
+            return False, f"Zone validation failed: {msg}"
+
+        zone_file = f"db.{zone_name}"
+        zone_path = os.path.join(self.zones_path, zone_file)
+
+        # A file without a declaration (left by a restore or a manual edit) is
+        # moved aside rather than overwritten or allowed to block the zone.
+        orphan = None
+        if os.path.exists(zone_path):
+            orphan = os.path.join(
+                self.zones_path,
+                '.orphan-%s-%s' % (zone_file, datetime.now().strftime('%Y%m%d%H%M%S')),
+            )
+            os.replace(zone_path, orphan)
+            current_app.logger.warning(f"Moved undeclared {zone_path} aside to {orphan}")
+
+        def put_orphan_back():
+            if orphan and os.path.exists(orphan) and not os.path.exists(zone_path):
+                os.replace(orphan, zone_path)
+
+        try:
+            with open(self.named_conf_local, 'r') as f:
+                previous_config = f.read()
+        except OSError as e:
+            current_app.logger.error(f"Cannot read {self.named_conf_local}: {e}")
+            put_orphan_back()
+            return False, "Could not read the BIND configuration"
+
+        zone_config = f'''
+zone "{zone_name}" {{
+    type master;
+    file "{zone_path}";
+    allow-transfer {{ slaves; }};
+    allow-update {{ none; }};
+    notify yes;
+    {self._also_notify_statement()}
+}};
+'''
+
+        try:
+            self._write_zone_file(zone_path, content)
+
+            ok, msg = write_named_conf_checked(
+                self.named_conf_local, previous_config + zone_config
+            )
+            if not ok:
+                current_app.logger.error(f"named-checkconf rejected zone {zone_name}: {msg}")
+                os.remove(zone_path)
+                put_orphan_back()
+                return False, "BIND rejected the configuration for this zone"
+
+            success, msg = self.reload_all()
+            if not success:
+                current_app.logger.error(
+                    f"Reload failed after creating {zone_name}, rolling back: {msg}"
+                )
+                with open(self.named_conf_local, 'w') as f:
+                    f.write(previous_config)
+                os.remove(zone_path)
+                put_orphan_back()
+                self.reload_all()
+                return False, "BIND could not load the new zone; nothing was changed"
+
+            return True, f"Zone {zone_name} created successfully"
+
+        except Exception as e:
+            current_app.logger.error(f"Error creating zone {zone_name}: {e}")
+            if os.path.exists(zone_path):
+                os.remove(zone_path)
+            put_orphan_back()
+            return False, "Could not create the zone"
+
+    @_serialized
     def create_zone(self, zone_name: str, nameserver_ip: str, admin_email: str = None) -> Tuple[bool, str]:
         """Create a new DNS zone"""
-        # Check if zone already exists
-        zones = self.get_zones()
-        if zone_name in zones:
+        zone_name = normalize_zone_name(zone_name)
+        nameserver_ip = normalize_ip(nameserver_ip)
+        if nameserver_ip is None:
+            return False, "Nameserver address must be an IP address"
+        admin = normalize_soa_rname(admin_email or f'admin.{zone_name}')
+
+        if self._zone_exists(zone_name):
             return False, f"Zone {zone_name} already exists"
 
-        # Generate zone file content
         serial = datetime.now().strftime('%Y%m%d') + '01'
-        admin = admin_email.replace('@', '.') if admin_email else f'admin.{zone_name}'
+        address_type = 'AAAA' if ':' in nameserver_ip else 'A'
 
         content = f"""$TTL 86400
-@   IN  SOA     ns1.{zone_name}. {admin}. (
+@   IN  SOA     ns1.{zone_name}. {admin} (
                 {serial} ; Serial
                 3600       ; Refresh (1 hour)
                 1800       ; Retry (30 minutes)
@@ -386,52 +573,13 @@ class DNSService:
 @               IN  NS      ns1.{zone_name}.
 
 ; Nameserver A record
-ns1             IN  A       {nameserver_ip}
+ns1             IN  {address_type:<7} {nameserver_ip}
 
 ; Add your records below
 """
+        return self._install_zone(zone_name, content)
 
-        # Validate zone content
-        valid, msg = self.validate_zone(zone_name, content)
-        if not valid:
-            return False, f"Zone validation failed: {msg}"
-
-        # Write zone file
-        zone_file = f"db.{zone_name}"
-        zone_path = os.path.join(self.zones_path, zone_file)
-
-        try:
-            with open(zone_path, 'w') as f:
-                f.write(content)
-            os.chmod(zone_path, 0o644)
-
-            # Add to named.conf.local
-            zone_config = f'''
-zone "{zone_name}" {{
-    type master;
-    file "{zone_path}";
-    allow-transfer {{ slaves; }};
-    allow-update {{ none; }};
-    notify yes;
-    {self._also_notify_statement()}
-}};
-'''
-            with open(self.named_conf_local, 'a') as f:
-                f.write(zone_config)
-
-            # Reload BIND
-            success, msg = self.reload_all()
-            if not success:
-                return False, f"Zone created but reload failed: {msg}"
-
-            return True, f"Zone {zone_name} created successfully"
-
-        except Exception as e:
-            # Cleanup on failure
-            if os.path.exists(zone_path):
-                os.remove(zone_path)
-            return False, str(e)
-
+    @_serialized
     def delete_zone(self, zone_name: str) -> Tuple[bool, str]:
         """Delete a DNS zone"""
         zones = self.get_zones()
@@ -453,22 +601,38 @@ zone "{zone_name}" {{
             if f'zone "{zone_name}"' in new_content:
                 return False, "Failed to remove zone from configuration"
 
-            with open(self.named_conf_local, 'w') as f:
-                f.write(new_content)
+            ok, msg = write_named_conf_checked(self.named_conf_local, new_content)
+            if not ok:
+                current_app.logger.error(
+                    f"named-checkconf rejected the config without {zone_name}: {msg}"
+                )
+                return False, "BIND rejected the configuration; nothing was changed"
 
-            # Delete zone file
-            if os.path.exists(zone_path):
-                os.remove(zone_path)
+            # Delete the zone file, but only one that lives in the zones
+            # directory: the path comes from named.conf.local, and a file
+            # clause pointing elsewhere must not turn this into deleting an
+            # arbitrary file.
+            zones_root = os.path.realpath(self.zones_path)
+            real_zone_path = os.path.realpath(zone_path)
+            if (os.path.dirname(real_zone_path) == zones_root
+                    and os.path.isfile(real_zone_path)):
+                os.remove(real_zone_path)
+            elif os.path.exists(zone_path):
+                current_app.logger.warning(
+                    f"Zone file {zone_path} is outside {self.zones_path}; left in place"
+                )
 
             # Reload BIND
             success, msg = self.reload_all()
             if not success:
-                return False, f"Zone deleted but reload failed: {msg}"
+                current_app.logger.error(f"Reload failed after deleting {zone_name}: {msg}")
+                return False, "Zone deleted but reload failed"
 
             return True, f"Zone {zone_name} deleted successfully"
 
         except Exception as e:
-            return False, str(e)
+            current_app.logger.error(f"Error deleting zone {zone_name}: {e}")
+            return False, "Could not delete the zone"
 
     def flush_cache(self) -> Tuple[bool, str]:
         """Flush DNS cache"""
@@ -613,33 +777,30 @@ zone "{zone_name}" {{
 
         return records
 
+    @_serialized
     def create_zone_from_data(self, zone_data: dict) -> Tuple[bool, str]:
         """Create zone from dictionary data (API compatible)"""
-        zone_name = zone_data['name']
-        primary_ns = zone_data.get('primary_ns', f'ns1.{zone_name}')
-        admin_email = zone_data.get('admin_email', f'admin.{zone_name}')
-        ttl = zone_data.get('ttl', 86400)
-        refresh = zone_data.get('refresh', 3600)
-        retry = zone_data.get('retry', 1800)
-        expire = zone_data.get('expire', 604800)
-        minimum = zone_data.get('minimum', 86400)
+        zone_name = normalize_zone_name(zone_data['name'])
+        primary_ns = normalize_soa_name(
+            zone_data.get('primary_ns') or f'ns1.{zone_name}', 'primary_ns'
+        )
+        admin = normalize_soa_rname(zone_data.get('admin_email') or f'admin.{zone_name}')
+        ttl = to_int(zone_data.get('ttl', 86400), 'ttl')
+        refresh = to_int(zone_data.get('refresh', 3600), 'refresh')
+        retry = to_int(zone_data.get('retry', 1800), 'retry')
+        expire = to_int(zone_data.get('expire', 604800), 'expire')
+        minimum = to_int(zone_data.get('minimum', 86400), 'minimum')
 
-        # Check if zone already exists
-        zones = self.get_zones()
-        if zone_name in zones:
+        if self._zone_exists(zone_name):
             return False, f"Zone {zone_name} already exists"
+
+        master_ip = normalize_ip(self.dns_master_ip)
+        if master_ip is None:
+            return False, "DNS_MASTER_IP is not a valid IP address"
+        address_type = 'AAAA' if ':' in master_ip else 'A'
 
         # Generate zone file content
         serial = datetime.now().strftime('%Y%m%d') + '01'
-        admin = admin_email.replace('@', '.')
-
-        # Ensure primary_ns ends with a dot
-        if not primary_ns.endswith('.'):
-            primary_ns = f'{primary_ns}.'
-
-        # Ensure admin ends with a dot (but only one)
-        if not admin.endswith('.'):
-            admin = f'{admin}.'
 
         # Get the nameserver hostname without trailing dot
         ns_hostname = primary_ns.rstrip('.')
@@ -660,140 +821,91 @@ zone "{zone_name}" {{
 @               IN  NS      {ns_short}
 
 ; Nameserver A record
-{ns_short}            IN  A       {self.dns_master_ip}
+{ns_short}            IN  {address_type:<7} {master_ip}
 
 ; Add your records below
 """
-
-        # Validate zone content
-        valid, msg = self.validate_zone(zone_name, content)
-        if not valid:
-            return False, f"Zone validation failed: {msg}"
-
-        # Write zone file
-        zone_file = f"db.{zone_name}"
-        zone_path = os.path.join(self.zones_path, zone_file)
-
-        try:
-            with open(zone_path, 'w') as f:
-                f.write(content)
-            os.chmod(zone_path, 0o644)
-
-            # Add to named.conf.local
-            zone_config = f'''
-zone "{zone_name}" {{
-    type master;
-    file "{zone_path}";
-    allow-transfer {{ slaves; }};
-    allow-update {{ none; }};
-    notify yes;
-    {self._also_notify_statement()}
-}};
-'''
-            with open(self.named_conf_local, 'a') as f:
-                f.write(zone_config)
-
-            # Reload BIND
-            success, msg = self.reload_all()
-            if not success:
-                return False, f"Zone created but reload failed: {msg}"
-
-            return True, f"Zone {zone_name} created successfully"
-
-        except Exception as e:
-            # Cleanup on failure
-            if os.path.exists(zone_path):
-                os.remove(zone_path)
-            return False, str(e)
+        return self._install_zone(zone_name, content)
 
     def add_record_from_data(self, zone_name: str, record_data: dict) -> Tuple[bool, str]:
         """Add record from dictionary data (API compatible)"""
-        hostname = record_data['name']
-        record_type = record_data['type']
-        value = record_data['value']
-        ttl = record_data.get('ttl', 3600)
-        priority = record_data.get('priority')
+        try:
+            record = normalize_record(record_data)
+        except ValidationError as exc:
+            return False, str(exc)
+        return self.add_record(zone_name, record['name'], record['type'], record['value'])
 
-        # Handle MX priority
-        if record_type == 'MX' and priority:
-            value = f"{priority} {value}"
-
-        return self.add_record(zone_name, hostname, record_type, value)
-
+    @_serialized
     def update_record(self, zone_name: str, old_name: str, old_type: str, new_data: dict) -> Tuple[bool, str]:
-        """Update an existing record"""
+        """Update an existing record.
+
+        Exactly one line is rewritten. When several records share the owner
+        and type (two MX, several TXT at "@"), `old_value` in new_data says
+        which one; without it the request is refused rather than collapsing
+        all of them into copies of the new record.
+        """
+        old_name = normalize_record_name(old_name)
+        old_type = normalize_record_type(old_type)
+        old_value = new_data.get('old_value')
+
+        merged = dict(new_data)
+        merged.setdefault('name', old_name)
+        merged.setdefault('type', old_type)
+        record = normalize_record(merged)
+
         content = self.get_zone_content(zone_name)
         if content is None:
             return False, f"Zone {zone_name} not found"
 
-        # Find and replace the record
         lines = content.split('\n')
-        new_lines = []
-        found = False
-
-        new_name = new_data.get('name', old_name)
-        new_type = new_data.get('type', old_type)
-        new_value = new_data['value']
-        new_ttl = new_data.get('ttl', 3600)
-        priority = new_data.get('priority')
-
-        if new_type == 'MX' and priority:
-            new_value = f"{priority} {new_value}"
-
-        for line in lines:
-            # Skip comments and empty lines
-            stripped = line.strip()
-            if not stripped or stripped.startswith(';') or stripped.startswith('$'):
-                new_lines.append(line)
+        candidates = []
+        for index, line in enumerate(lines):
+            parsed = self._parse_record_line(line)
+            if not parsed:
                 continue
+            owner, rtype, rdata = parsed
+            if owner.lower() == old_name.lower() and rtype.upper() == old_type:
+                candidates.append((index, rdata))
 
-            # Skip SOA records
-            if 'SOA' in stripped:
-                new_lines.append(line)
-                continue
+        if isinstance(old_value, str) and old_value.strip():
+            candidates = [c for c in candidates if self._same_rdata(c[1], old_value, old_type)]
 
-            # Parse the record line: hostname [TTL] IN TYPE value
-            match = re.match(r'^(\S+)\s+(?:(\d+)\s+)?(?:IN\s+)?(\w+)\s+(.+)$', stripped)
-            if match:
-                rec_name = match.group(1)
-                rec_type = match.group(3)
-
-                # Check if this is the record to update (case-insensitive)
-                if rec_name.upper() == old_name.upper() and rec_type.upper() == old_type.upper():
-                    # Replace with new record
-                    new_line = f"{new_name:<16} {new_ttl}  IN  {new_type:<6} {new_value}"
-                    new_lines.append(new_line)
-                    found = True
-                    continue
-
-            new_lines.append(line)
-
-        if not found:
+        if not candidates:
             return False, "Record not found"
+        if len(candidates) > 1:
+            return False, (
+                "Several records match this name and type; "
+                "send old_value to say which one to update"
+            )
 
-        content = '\n'.join(new_lines)
+        lines[candidates[0][0]] = self._format_record(
+            record['name'], record['type'], record['value'], record['ttl']
+        )
+
+        content = '\n'.join(lines)
         return self.update_zone_content(zone_name, content)
 
+    @_serialized
     def update_zone_soa(self, zone_name: str, soa_data: dict) -> Tuple[bool, str]:
         """Update zone SOA settings"""
         content = self.get_zone_content(zone_name)
         if content is None:
             return False, f"Zone {zone_name} not found"
 
-        # Update SOA values
-        if 'ttl' in soa_data:
-            content = re.sub(r'\$TTL\s+\d+', f"$TTL {soa_data['ttl']}", content)
-
-        if 'refresh' in soa_data:
-            content = re.sub(r'(\d+)\s*;\s*Refresh', f"{soa_data['refresh']}       ; Refresh", content)
-
-        if 'retry' in soa_data:
-            content = re.sub(r'(\d+)\s*;\s*Retry', f"{soa_data['retry']}       ; Retry", content)
-
-        if 'expire' in soa_data:
-            content = re.sub(r'(\d+)\s*;\s*Expire', f"{soa_data['expire']}     ; Expire", content)
-
-        if 'minimum' in soa_data:
-            content = re.sub(r'(\d+)\s*\)\s*;\s*Minimum', f"{soa_data['minimum']} )    ; Minimum", content)
+        # Each value is coerced to an integer and substituted through a
+        # function: as raw text it could carry a newline and a directive into
+        # the zone file, and as a replacement template a backslash in it is a
+        # regex group reference.
+        fields = (
+            ('ttl', r'\$TTL\s+\d+', '$TTL {}'),
+            ('refresh', r'(\d+)\s*;\s*Refresh', '{}       ; Refresh'),
+            ('retry', r'(\d+)\s*;\s*Retry', '{}       ; Retry'),
+            ('expire', r'(\d+)\s*;\s*Expire', '{}     ; Expire'),
+            ('minimum', r'(\d+)\s*\)\s*;\s*Minimum', '{} )    ; Minimum'),
+        )
+        for field, pattern, template in fields:
+            if field in soa_data and soa_data[field] is not None:
+                replacement = template.format(to_int(soa_data[field], field))
+                content = re.sub(pattern, lambda m: replacement, content)
 
         return self.update_zone_content(zone_name, content)

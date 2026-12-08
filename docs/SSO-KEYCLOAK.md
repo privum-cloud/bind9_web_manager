@@ -19,7 +19,7 @@ Local admin login stays available alongside it as a break-glass path.
    - Mapper type: `Group Membership`
    - Name: `groups`
    - Token claim name: `groups`
-   - Full group path: `OFF`
+   - Full group path: `ON` (recommended: see below)
 
 4. **Create the groups** used for role mapping:
 
@@ -73,8 +73,30 @@ sudo systemctl restart dns-manager-api
 5. The user is created or updated from their Keycloak profile.
 6. Their role is assigned from their group membership.
 
-Group-to-role mapping is re-evaluated on **every request**, so removing someone from a Keycloak
-group takes effect immediately — no need to touch DNS Manager.
+Roles are taken from the group claim at sign-in. A DNS Manager session lasts at most 12 hours
+and cannot be refreshed, so removing someone from a Keycloak group takes effect at their next
+sign-in, within 12 hours at the latest.
+
+**Group names are matched exactly.** With *Full group path* on, the claim carries `/dns-admin`
+for a top-level group, which matches the mapping key `dns-admin`; a subgroup that happens to be
+called `dns-admin` somewhere else in the realm arrives as `/other/dns-admin` and does **not**
+match. To map a nested group, use its full path as the key (`{"/infra/dns-admin": "admin"}`).
+With *Full group path* off, Keycloak sends bare names and any group called `dns-admin`, at any
+depth, grants the admin role: only use that if nobody else can create groups in the realm.
+
+**Upgrading from a version before the security hardening:**
+
+- The access token must be issued to this client: Keycloak's default `azp` claim is enough,
+  or add an *Audience* mapper for the client. Tokens issued to other clients of the realm
+  are refused.
+- `KEYCLOAK_VERIFY_SSL` now defaults to `true`. With a self-signed certificate, install the
+  CA on the server (preferred) or set `KEYCLOAK_VERIFY_SSL=false` for a lab.
+- The nginx Content-Security-Policy allows the browser to reach Keycloak over `https:` only.
+  A Keycloak served over plain HTTP needs its origin added to `connect-src` in
+  `configs/nginx/dns-manager.conf`, which also sends passwords in clear: prefer HTTPS.
+
+An existing local account is linked to an SSO identity by e-mail only when Keycloak marks the
+address as verified, the account is not yet linked, and it is not an administrator.
 
 ## Roles and permissions
 
