@@ -39,7 +39,7 @@ tail -f /var/log/nginx/access.log
 | Path | What's there |
 |---|---|
 | `/opt/dns-manager/` | Application install |
-| `/opt/dns-manager/.env` | Configuration |
+| `/opt/dns-manager/.env` | Configuration, including `FLASK_SECRET_KEY` and `MFA_ENCRYPTION_KEY` (keep a copy of the latter) |
 | `/opt/dns-manager/data/` | SQLite database |
 | `/opt/dns-manager/backups/` | Backups |
 | `/opt/dns-manager/admin-password.txt` | Admin password from install time |
@@ -148,8 +148,27 @@ with app.app_context():
 journalctl -u dns-manager-api -n 50 --no-pager
 ```
 
-Most common causes: a missing or too-short `FLASK_SECRET_KEY` in `/opt/dns-manager/.env`, a
-database file the `dns-manager` user can't write, or port 5000 already taken.
+Most common causes: a missing or too-short `FLASK_SECRET_KEY` or `MFA_ENCRYPTION_KEY` in
+`/opt/dns-manager/.env` (an upgrade from a version before 2FA encryption needs the latter:
+re-run the installer, or add `MFA_ENCRYPTION_KEY=` followed by the output of
+`python3 -c "import secrets; print(secrets.token_hex(32))"`), a database file the
+`dns-manager` user can't write, or port 5000 already taken.
+
+### Rotate the 2FA encryption key
+
+TOTP secrets and backup codes are stored encrypted under `MFA_ENCRYPTION_KEY`. To change the
+key without disabling anyone's 2FA:
+
+1. In `/opt/dns-manager/.env`, add `MFA_ENCRYPTION_OLD_KEYS=<current key>` and set
+   `MFA_ENCRYPTION_KEY` to a new random value.
+2. `sudo systemctl restart dns-manager-api`. At startup everything is re-encrypted under the
+   new key.
+3. Remove the `MFA_ENCRYPTION_OLD_KEYS` line and restart again.
+
+If the key is lost, the API logs `cannot be decrypted` for each user with 2FA. Those users
+cannot log in until their 2FA is reset (below), after which they enrol again.
+
+`FLASK_SECRET_KEY` is independent of it: rotating that one only ends every session.
 
 ### Health check
 

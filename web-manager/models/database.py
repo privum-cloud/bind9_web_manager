@@ -55,6 +55,10 @@ def init_db(app):
     with app.app_context():
         create_tables()
         seed_initial_data()
+        # Encrypt 2FA data left in plaintext by older versions, and re-key data
+        # still under a key listed in MFA_ENCRYPTION_OLD_KEYS.
+        from .mfa_crypto import migrate_mfa_storage
+        migrate_mfa_storage()
 
     return db
 

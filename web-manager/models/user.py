@@ -4,6 +4,7 @@ SQLAlchemy model for user management
 """
 from datetime import datetime
 from .database import db
+from . import mfa_crypto
 import bcrypt
 
 
@@ -24,10 +25,13 @@ class User(db.Model):
     # Security fields
     must_change_password = db.Column(db.Boolean, default=True)  # Force password change on first login
 
-    # 2FA/TOTP fields
-    totp_secret = db.Column(db.String(32), nullable=True)
+    # 2FA/TOTP fields. The secret and the backup codes are stored encrypted
+    # (models/mfa_crypto.py); use the totp_secret / backup_codes properties,
+    # never the underscored columns. Text, not String(32): a Fernet token is
+    # about 120 characters.
+    _totp_secret = db.Column('totp_secret', db.Text, nullable=True)
     totp_enabled = db.Column(db.Boolean, default=False)
-    backup_codes = db.Column(db.JSON, nullable=True)
+    _backup_codes = db.Column('backup_codes', db.JSON, nullable=True)
 
     # SSO/Keycloak fields
     keycloak_id = db.Column(db.String(255), unique=True, nullable=True, index=True)
@@ -84,6 +88,24 @@ class User(db.Model):
             data['email'] = self.email
         return data
 
+    @property
+    def totp_secret(self):
+        """The base32 TOTP secret, or None (not set up, or not decryptable)."""
+        return mfa_crypto.load_secret(self._totp_secret, self.id)
+
+    @totp_secret.setter
+    def totp_secret(self, value):
+        self._totp_secret = mfa_crypto.store_secret(value)
+
+    @property
+    def backup_codes(self):
+        """Remaining backup codes as a list, or None."""
+        return mfa_crypto.load_codes(self._backup_codes, self.id)
+
+    @backup_codes.setter
+    def backup_codes(self, value):
+        self._backup_codes = mfa_crypto.store_codes(value)
+
     def generate_totp_secret(self):
         """Generate a new TOTP secret"""
         import pyotp
@@ -121,7 +143,7 @@ class User(db.Model):
         matched_step = None
         for step in (current_step - 1, current_step, current_step + 1):
             expected = totp.at(step * totp.interval)
-            if hmac.compare_digest(expected, code):
+            if hmac.compare_digest(expected.encode(), code.encode()):
                 matched_step = step
                 break
         if matched_step is None:
@@ -158,17 +180,21 @@ class User(db.Model):
 
     def verify_backup_code(self, code):
         """Verify and consume a backup code"""
-        if not self.backup_codes or not isinstance(code, str):
+        import hmac
+
+        codes = self.backup_codes
+        if not codes or not isinstance(code, str):
             return False
         code = code.upper().replace('-', '').replace(' ', '')
-        if code in self.backup_codes:
-            # Create a new list to force SQLAlchemy to detect the change
-            codes = list(self.backup_codes)
-            codes.remove(code)
-            self.backup_codes = codes
-            db.session.commit()
-            return True
-        return False
+        # Bytes: compare_digest refuses str with non-ASCII characters.
+        given = code.encode()
+        match = next((stored for stored in codes if hmac.compare_digest(stored.encode(), given)), None)
+        if match is None:
+            return False
+        codes.remove(match)
+        self.backup_codes = codes
+        db.session.commit()
+        return True
 
     def has_permission(self, action):
         """Check if user has permission for action"""

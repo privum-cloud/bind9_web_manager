@@ -114,6 +114,12 @@ class Config:
     # generates a throwaway one in development.
     SECRET_KEY = os.environ.get('FLASK_SECRET_KEY', '')
 
+    # Encrypts TOTP secrets and backup codes in the database (models/mfa_crypto.py).
+    # Separate from SECRET_KEY on purpose: rotating the signing key ends sessions,
+    # rotating this one without MFA_ENCRYPTION_OLD_KEYS disables everyone's 2FA.
+    MFA_ENCRYPTION_KEY = os.environ.get('MFA_ENCRYPTION_KEY', '')
+    MFA_ENCRYPTION_OLD_KEYS = os.environ.get('MFA_ENCRYPTION_OLD_KEYS', '')
+
     # Session
     PERMANENT_SESSION_LIFETIME = timedelta(minutes=30)
     SESSION_COOKIE_HTTPONLY = True

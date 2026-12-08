@@ -103,6 +103,8 @@ The ones that matter most:
 | Variable | Description | Default |
 |---|---|---|
 | `FLASK_SECRET_KEY` | JWT signing key — **required**, generate a random one | – |
+| `MFA_ENCRYPTION_KEY` | Encrypts 2FA secrets and backup codes in the database — **required**; the installer generates it. Back it up: without it every 2FA user must enrol again | – |
+| `MFA_ENCRYPTION_OLD_KEYS` | Comma-separated previous 2FA keys, only while rotating it | none |
 | `FLASK_ENV` | `production` or `development` | `production` |
 | `CORS_ORIGINS` | Comma-separated origins allowed to call the API from another site (the bundled UI needs none) | none in production; localhost dev servers otherwise |
 | `DATABASE_URL` | Set for PostgreSQL; unset uses SQLite | SQLite |
@@ -195,7 +197,7 @@ Before exposing an install to a network you don't fully control:
 - Put TLS in front of it — the bundled nginx config serves plain HTTP by default.
 - Change the admin password and enable 2FA on every admin account.
 - Restrict who can reach port 53 and the web UI at the firewall.
-- Set a strong random `FLASK_SECRET_KEY`; the API warns loudly if you don't.
+- Set a strong random `FLASK_SECRET_KEY` and `MFA_ENCRYPTION_KEY`; in production the API refuses to start without them.
 
 ## License
 

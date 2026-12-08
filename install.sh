@@ -487,6 +487,21 @@ install_api() {
         SECRET_KEY=$(generate_secret_key)
     fi
 
+    # The 2FA encryption key is kept even more carefully: a new one would make
+    # every enrolled user's 2FA secret unreadable. It is generated only when
+    # there is none; a short one is kept as is (the API then refuses to start
+    # and says why) rather than silently replaced.
+    MFA_KEY=""
+    MFA_OLD_KEYS=""
+    if [ -f "${INSTALL_DIR}/.env" ]; then
+        MFA_KEY=$(grep -E '^MFA_ENCRYPTION_KEY=' "${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2-)
+        MFA_OLD_KEYS=$(grep -E '^MFA_ENCRYPTION_OLD_KEYS=' "${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2-)
+    fi
+    if [ -z "$MFA_KEY" ]; then
+        MFA_KEY=$(generate_secret_key)
+        log_info "Generated the 2FA encryption key (MFA_ENCRYPTION_KEY in ${INSTALL_DIR}/.env): back it up"
+    fi
+
     # Without this the API falls back to detecting its own address, and an older
     # fallback of 127.0.0.1 is what put a loopback nameserver A record into every
     # zone created through the UI.
@@ -497,6 +512,7 @@ install_api() {
     cat > "${INSTALL_DIR}/.env" << EOF
 FLASK_ENV=production
 FLASK_SECRET_KEY=${SECRET_KEY}
+MFA_ENCRYPTION_KEY=${MFA_KEY}
 DNS_MASTER_HOST=localhost
 DNS_MASTER_IP=${SERVER_IP}
 ZONES_PATH=${BIND_ZONES_DIR}
@@ -505,6 +521,9 @@ NAMED_CONF_LOCAL=${BIND_CONFIG_DIR}/named.conf.local
 BIND_CONFIG_DIR=${BIND_CONFIG_DIR}
 BACKUP_PATH=${INSTALL_DIR}/backups
 EOF
+    if [ -n "$MFA_OLD_KEYS" ]; then
+        echo "MFA_ENCRYPTION_OLD_KEYS=${MFA_OLD_KEYS}" >> "${INSTALL_DIR}/.env"
+    fi
 
     mkdir -p "${INSTALL_DIR}/backups"
 
