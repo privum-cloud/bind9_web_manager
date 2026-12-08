@@ -53,6 +53,34 @@ tail -f /var/log/nginx/access.log
 The database is at `/opt/dns-manager/data/dns_manager.db` on a default install. **Back it up
 before any manual change.**
 
+## Firewall
+
+The installer adds these rules to ufw or firewalld but does not switch the firewall on. Nothing
+else needs to be reachable from the network:
+
+| Host | Port | From | What |
+|---|---|---|---|
+| both | 22/tcp (or sshd's port) | admins | SSH |
+| both | 53/tcp, 53/udp | clients, the other DNS servers | DNS, zone transfers (TCP), NOTIFY (UDP) |
+| primary | 80/tcp (443/tcp with TLS) | users, secondaries | web UI and API; secondaries call it for enrollment, heartbeat and the zone list |
+| secondary | 5001/tcp | the primary only | slave agent: it edits BIND's configuration |
+
+The API (`127.0.0.1:5000`) and `rndc` (`127.0.0.1:953`) listen on loopback only. Everything the
+servers start themselves (zone transfers from the secondary, pushes from the primary) is
+outbound and needs no inbound rule on the side that starts it.
+
+To switch ufw on remotely without risking your own session, schedule an automatic undo first,
+check from a **new** SSH connection, then cancel it:
+
+```bash
+sudo systemd-run --on-active=300 --unit=ufw-safety ufw disable   # undo in 5 minutes
+sudo ufw enable
+# new terminal: ssh in again, dig @server, open the UI...
+sudo systemctl stop ufw-safety.timer                              # keep the firewall on
+```
+
+Check the address list in the agent rule (`ufw status`) if the primary ever changes address.
+
 ## Secondary-server tokens
 
 The master installer generates a 24-hour token and writes it to

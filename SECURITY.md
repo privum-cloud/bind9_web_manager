@@ -2,10 +2,12 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in PRIVUM DNS Manager, please report it responsibly:
+If you discover a security vulnerability in PRIVUM DNS Manager, please report it privately:
 
-1. **Do not** open a public issue
-2. Email security concerns
+1. **Do not** open a public issue, pull request or discussion.
+2. Report it through GitHub's private vulnerability reporting: open the repository's
+   **Security** tab and choose **Report a vulnerability**, or go straight to
+   <https://github.com/privum-cloud/bind9_web_manager/security/advisories/new>. Only the maintainers can see the report.
 3. Include:
    - Description of the vulnerability
    - Steps to reproduce
@@ -218,4 +220,4 @@ This software can be configured to meet common compliance requirements:
 
 ---
 
-For additional security questions, contact the PRIVUM team.
+For other security questions, use the same private reporting form: <https://github.com/privum-cloud/bind9_web_manager/security/advisories/new>.
