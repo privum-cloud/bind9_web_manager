@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 import { Loader2, AlertCircle } from 'lucide-react'
 import { useAuth } from '@/hooks/useAuth'
 import { authAPI } from '@/services/api'

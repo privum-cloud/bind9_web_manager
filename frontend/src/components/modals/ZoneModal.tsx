@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 import { X } from 'lucide-react'
 import { zonesAPI } from '@/services/api'
 import { Button } from '@/components/ui/button'

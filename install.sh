@@ -290,6 +290,20 @@ download_source() {
     fi
 }
 
+# Major version of the `node` on PATH (18 for v18.19.1), or 0 when there is
+# none or its version cannot be read.
+node_major() {
+    local version
+    version=$(node -v 2>/dev/null) || version=""
+    version=${version#v}
+    version=${version%%.*}
+    if [[ "$version" =~ ^[0-9]+$ ]]; then
+        echo "$version"
+    else
+        echo 0
+    fi
+}
+
 install_dependencies_master() {
     log_info "Installing dependencies..."
 
@@ -325,15 +339,26 @@ install_dependencies_master() {
             openssl-devel
     fi
 
-    # Install Node.js 20 LTS
-    if ! command -v node &> /dev/null; then
-        log_info "Installing Node.js 20..."
+    # Install Node.js 20 LTS, or upgrade an older one: the frontend build
+    # (React Router 7) needs Node >= 20.
+    if [ "$(node_major)" -lt 20 ]; then
+        if command -v node &> /dev/null; then
+            log_info "Upgrading Node.js $(node -v 2>/dev/null) to Node.js 20..."
+        else
+            log_info "Installing Node.js 20..."
+        fi
         if [ "$DISTRO_FAMILY" == "debian" ]; then
             curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
         else
             curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
         fi
         $PKG_INSTALL nodejs
+        hash -r
+        if [ "$(node_major)" -lt 20 ]; then
+            log_error "Node.js >= 20 is required, but $(command -v node || echo node) is $(node -v 2>/dev/null || echo missing)."
+            log_error "Remove or upgrade that Node.js (an older install earlier on PATH, or a dnf module stream) and re-run the installer."
+            exit 1
+        fi
     fi
 
     log_success "Dependencies installed"
