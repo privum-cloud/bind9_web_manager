@@ -50,6 +50,29 @@ def create_app():
         )
         app.config['SECRET_KEY'] = secrets.token_hex(32)
 
+    # 2FA secrets are encrypted with this key (models/mfa_crypto.py). Losing it
+    # means every 2FA user has to enrol again, so production will not start
+    # without one rather than invent a key that dies with the process.
+    if not validate_secret_key(app.config.get('MFA_ENCRYPTION_KEY')):
+        if is_production():
+            raise RuntimeError(
+                'MFA_ENCRYPTION_KEY is missing or insecure. Set it in /opt/dns-manager/.env '
+                'to at least 32 random characters (python3 -c "import secrets; '
+                'print(secrets.token_hex(32))") and keep a copy: it encrypts every '
+                "user's 2FA secret. Re-running install.sh adds one."
+            )
+        app.logger.warning(
+            'MFA_ENCRYPTION_KEY is not set: using a random key for this process '
+            '(2FA set up now stops working after a restart).'
+        )
+        app.config['MFA_ENCRYPTION_KEY'] = secrets.token_hex(32)
+        app.config['MFA_ENCRYPTION_KEY_EPHEMERAL'] = True
+    elif app.config['MFA_ENCRYPTION_KEY'] == app.config['SECRET_KEY']:
+        app.logger.warning(
+            'MFA_ENCRYPTION_KEY equals FLASK_SECRET_KEY: rotating the signing key '
+            "would then make every 2FA secret unreadable. Give it its own value."
+        )
+
     # Request bodies are small JSON documents.
     app.config.setdefault('MAX_CONTENT_LENGTH', 1024 * 1024)
 

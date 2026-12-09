@@ -116,6 +116,7 @@ r = c.post('/api/auth/2fa/setup', headers=H(a)); sec2 = r.json.get('secret')
 r = c.post('/api/auth/2fa/verify', json={'code': pyotp.TOTP(sec2).now()}, headers=H(a))
 check('2FA enable returns a new token', r.status_code == 200 and r.json.get('token'), (r.status_code, r.json))
 a2 = r.json.get('token')
+tf_codes = r.json.get('backup_codes') or []
 check('other session dead after 2FA enable', c.get('/api/zones', headers=H(b)).status_code == 401)
 check('rotated session works', c.get('/api/zones', headers=H(a2)).status_code == 200)
 check('CORS not offered to a foreign origin', 'Access-Control-Allow-Origin' not in c.get('/api', headers={'Origin':'https://evil.example'}).headers)
@@ -131,6 +132,89 @@ time.sleep(1.1)
 r = c.post('/api/users', json={'username':'zz','email':'zz@example.com','password':'Zz-password-67890','role':'admin'}, headers=H(new2))
 check('recreated user reuses the id', r.status_code == 201 and r.json['user']['id'] == zid, (r.status_code, r.json.get('user', {}).get('id'), zid))
 check("old account's token rejected for the new account", c.get('/api/users', headers=H(old_zz)).status_code == 401)
+
+# 2FA material is encrypted at rest
+import sqlite3, subprocess, secrets as _secrets
+from models import mfa_crypto
+dbfile = os.environ['DATABASE_URL'].replace('sqlite:///', '')
+def raw(username):
+    con = sqlite3.connect(dbfile)
+    try:
+        return con.execute('select totp_secret, backup_codes from users where username=?', (username,)).fetchone()
+    finally:
+        con.close()
+rs, rb = raw('tf')
+check('TOTP secret stored encrypted', rs and rs.startswith('gAAAAA') and sec2 not in rs, (rs or '')[:12])
+check('backup codes stored encrypted', rb and isinstance(json.loads(rb), str) and not any(code in rb for code in tf_codes), (rb or '')[:20])
+with app.app_context():
+    u = User.query.filter_by(username='tf').first()
+    check('model still reads the secret and codes', u.totp_secret == sec2 and u.backup_codes == tf_codes and len(tf_codes) == 8)
+
+# rows written in plaintext by older versions are encrypted at startup
+legacy_secret = pyotp.random_base32()
+app.config['MFA_ENCRYPTION_KEY'] = _secrets.token_hex(32)  # what a configured install has
+app.config['MFA_ENCRYPTION_KEY_EPHEMERAL'] = False
+con = sqlite3.connect(dbfile)
+con.execute("update users set totp_secret=?, backup_codes=?, totp_enabled=1, must_change_password=0 where username='zz'",
+            (legacy_secret, json.dumps(['AAAA1111', 'BBBB2222', 'CCCC3333'])))
+con.commit(); con.close()
+app.config['MFA_ENCRYPTION_KEY_EPHEMERAL'] = True
+with app.app_context():
+    mfa_crypto.migrate_mfa_storage()
+check('throwaway dev key never encrypts stored plaintext', raw('zz')[0] == legacy_secret, raw('zz')[0][:12])
+app.config['MFA_ENCRYPTION_KEY_EPHEMERAL'] = False
+with app.app_context():
+    mfa_crypto.migrate_mfa_storage()
+rs, rb = raw('zz')
+check('legacy plaintext secret encrypted at startup', rs.startswith('gAAAAA') and legacy_secret not in rs, rs[:12])
+check('legacy backup codes encrypted at startup', isinstance(json.loads(rb), str) and 'AAAA1111' not in rb, rb[:20])
+with app.app_context():
+    mfa_crypto.migrate_mfa_storage()
+check('second startup leaves encrypted rows alone', raw('zz') == (rs, rb))
+r = login('zz', 'Zz-password-67890', ip='203.0.113.100', code=pyotp.TOTP(legacy_secret).now())
+check('TOTP login works after migration', r.status_code == 200, (r.status_code, r.json))
+r = login('zz', 'Zz-password-67890', ip='203.0.113.101', code='aaaa-1111')
+check('backup code accepted', r.status_code == 200, (r.status_code, r.json))
+r = login('zz', 'Zz-password-67890', ip='203.0.113.102', code='AAAA1111')
+check('backup code accepted only once', r.status_code == 401, r.status_code)
+r = login('zz', 'Zz-password-67890', ip='203.0.113.103', code='\u00e9\u00e9\u00e9\u00e9')
+check('non-ASCII code refused without an error', r.status_code == 401, r.status_code)
+
+# key rotation through MFA_ENCRYPTION_OLD_KEYS
+old_key = app.config['MFA_ENCRYPTION_KEY']
+app.config['MFA_ENCRYPTION_KEY'] = _secrets.token_hex(32)
+app.config['MFA_ENCRYPTION_OLD_KEYS'] = old_key
+with app.app_context():
+    mfa_crypto.migrate_mfa_storage()
+rs2, rb2 = raw('zz')
+app.config['MFA_ENCRYPTION_OLD_KEYS'] = ''
+check('rotation re-encrypts under the new key', rs2 != rs and rb2 != rb)
+r = login('zz', 'Zz-password-67890', ip='203.0.113.104', code='BBBB2222')
+check('2FA works with only the new key after rotation', r.status_code == 200, (r.status_code, r.json))
+
+# a wrong key locks 2FA users out, cleanly
+good_key = app.config['MFA_ENCRYPTION_KEY']
+app.config['MFA_ENCRYPTION_KEY'] = _secrets.token_hex(32)
+r = login('zz', 'Zz-password-67890', ip='203.0.113.105', code='CCCC3333')
+check('undecryptable 2FA data: 401, not 500', r.status_code == 401, r.status_code)
+before = raw('zz')
+with app.app_context():
+    mfa_crypto.migrate_mfa_storage()
+check('startup with a wrong key changes nothing', raw('zz') == before)
+app.config['MFA_ENCRYPTION_KEY'] = good_key
+r = login('zz', 'Zz-password-67890', ip='203.0.113.106', code='CCCC3333')
+check('right key back: 2FA works again', r.status_code == 200, (r.status_code, r.json))
+
+# production does not start without the key
+env = dict(os.environ, FLASK_ENV='production', FLASK_SECRET_KEY=_secrets.token_hex(32))
+env.pop('MFA_ENCRYPTION_KEY', None)
+p = subprocess.run([sys.executable, '-c', 'import app'], cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'web-manager'),
+                   env=env, capture_output=True, text=True, timeout=120)
+check('production refuses to start without MFA_ENCRYPTION_KEY', p.returncode != 0 and 'MFA_ENCRYPTION_KEY is missing' in p.stderr, p.stderr[-300:])
+env['MFA_ENCRYPTION_KEY'] = _secrets.token_hex(32)
+p = subprocess.run([sys.executable, '-c', 'import app'], cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'web-manager'),
+                   env=env, capture_output=True, text=True, timeout=120)
+check('production starts with it', p.returncode == 0, p.stderr[-300:])
 
 # slave endpoints
 check('/api/slaves/zones requires a slave', c.get('/api/slaves/zones', headers={'X-Forwarded-For':'203.0.113.60'}).status_code == 401)

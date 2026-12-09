@@ -82,6 +82,8 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    - Go to Profile > Security > Enable 2FA
    - Use a TOTP app like Google Authenticator or Authy
    - Store backup codes securely
+   - Back up `MFA_ENCRYPTION_KEY` from `/opt/dns-manager/.env` together with the database:
+     without the key nobody can pass 2FA, and every 2FA user has to be reset and enrol again
 
 2. **SSO Integration (Recommended for enterprises)**
    - Configure Keycloak or another OIDC provider
@@ -137,7 +139,11 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
 1. **SQLite (default)**
    - Database file has 600 permissions, its directory 750, owned by the service user
    - Located in `/opt/dns-manager/data/`
-   - Holds password hashes, TOTP secrets and the slave enrollment token hashes
+   - Holds password hashes, the slave enrollment token hashes, and the users' TOTP secrets and
+     backup codes, which are encrypted (Fernet: AES-128-CBC with HMAC-SHA256) under
+     `MFA_ENCRYPTION_KEY` from the 0600 `.env`. A copy of the database file alone does not
+     reveal anyone's second factor. Someone with root on the server can read both the key and
+     the database, so this does not protect against that.
    - Regular backups recommended
 
 2. **PostgreSQL (optional)**
