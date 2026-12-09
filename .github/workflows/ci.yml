@@ -61,3 +61,5 @@ jobs:
         run: |
           bash -n install.sh
           bash -n tests/integration/run.sh tests/integration/container.sh
+      - name: Installer functions
+        run: bash tests/installer/heartbeat_cron.sh

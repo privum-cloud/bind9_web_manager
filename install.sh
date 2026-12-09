@@ -1115,6 +1115,31 @@ register_slave() {
     fi
 }
 
+# Put the 5-minute heartbeat in root's crontab, replacing an earlier heartbeat
+# line and the legacy zone-sync cron (the agent replaced it). Other entries stay.
+install_heartbeat_cron() {
+    local line="*/5 * * * * /usr/local/bin/dns-manager-heartbeat.sh"
+    if ! command -v crontab >/dev/null 2>&1; then
+        log_warn "crontab not found (install cron or cronie): the heartbeat is not scheduled."
+        log_warn "Then add this line to root's crontab: $line"
+        return 0
+    fi
+    # On a host with no crontab yet, `crontab -l` fails and grep -v selects
+    # nothing, so the filter returns non-zero. Without `|| true`, set -e ended the
+    # group before the echo and an EMPTY crontab was installed, silently.
+    {
+        crontab -l 2>/dev/null | grep -v -e dns-manager-heartbeat -e dns-manager-sync-zones || true
+        echo "$line"
+    } | crontab - 2>/dev/null || true
+    if crontab -l 2>/dev/null | grep -qxF "$line"; then
+        log_success "Heartbeat scheduled every 5 minutes (root crontab)"
+    else
+        log_warn "Could not add the heartbeat to root's crontab: the master will not see"
+        log_warn "this slave's last-seen time. Add this line with 'crontab -e':"
+        log_warn "  $line"
+    fi
+}
+
 setup_slave_agent() {
     log_info "Setting up slave-agent (push from master) and heartbeat..."
 
@@ -1154,12 +1179,7 @@ curl -s -X POST "${MASTER_URL}/api/slaves/heartbeat" \
 EOF
     chmod +x /usr/local/bin/dns-manager-heartbeat.sh
 
-    # Drop any legacy zone-sync cron from previous installs — agent replaces it.
-    (crontab -l 2>/dev/null \
-        | grep -v dns-manager-heartbeat \
-        | grep -v dns-manager-sync-zones \
-        ; echo "*/5 * * * * /usr/local/bin/dns-manager-heartbeat.sh") | crontab -
-
+    install_heartbeat_cron
     rm -f /usr/local/bin/dns-manager-sync-zones.sh
 
     # Deploy the slave-agent (HTTP service that receives push from master)
@@ -1262,4 +1282,8 @@ main() {
     fi
 }
 
-main "$@"
+# Run only when executed (bash install.sh, curl | bash). When sourced, as the
+# installer tests do, just define the functions.
+if ! (return 0 2>/dev/null); then
+    main "$@"
+fi
