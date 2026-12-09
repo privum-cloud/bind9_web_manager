@@ -114,6 +114,20 @@ dig @<secondary-ip> <zone> SOA +short
 sudo rndc retransfer <zone>
 ```
 
+### A secondary's "last seen" never changes
+
+Each secondary reports in every 5 minutes from root's crontab. Earlier versions of the installer
+left that crontab **empty** on a host that had none, so freshly installed secondaries never
+sent a heartbeat on their own. On the secondary:
+
+```bash
+sudo crontab -l | grep dns-manager-heartbeat     # nothing printed = not scheduled
+( sudo crontab -l 2>/dev/null; echo "*/5 * * * * /usr/local/bin/dns-manager-heartbeat.sh" ) | sudo crontab -
+sudo /usr/local/bin/dns-manager-heartbeat.sh     # report in now
+```
+
+Only the "last seen" time depends on this; zone sync does not.
+
 ### Reset a user's 2FA
 
 If someone loses access to their authenticator app:
