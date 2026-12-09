@@ -82,8 +82,9 @@ We will acknowledge receipt within 48 hours and provide a detailed response with
    - Go to Profile > Security > Enable 2FA
    - Use a TOTP app like Google Authenticator or Authy
    - Store backup codes securely
-   - Back up `MFA_ENCRYPTION_KEY` from `/opt/dns-manager/.env` together with the database:
-     without the key nobody can pass 2FA, and every 2FA user has to be reset and enrol again
+   - Back up `MFA_ENCRYPTION_KEY` from `/opt/dns-manager/.env` whenever you back up the
+     database, but keep it apart from those backups: without the key nobody can pass 2FA, and
+     every 2FA user has to be reset and enrol again
 
 2. **SSO Integration (Recommended for enterprises)**
    - Configure Keycloak or another OIDC provider

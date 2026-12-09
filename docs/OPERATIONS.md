@@ -39,7 +39,7 @@ tail -f /var/log/nginx/access.log
 | Path | What's there |
 |---|---|
 | `/opt/dns-manager/` | Application install |
-| `/opt/dns-manager/.env` | Configuration, including `FLASK_SECRET_KEY` and `MFA_ENCRYPTION_KEY` (keep a copy of the latter) |
+| `/opt/dns-manager/.env` | Configuration, including `FLASK_SECRET_KEY` and `MFA_ENCRYPTION_KEY` (keep a copy of the latter off the server: see [Back up the 2FA encryption key](#back-up-the-2fa-encryption-key)) |
 | `/opt/dns-manager/data/` | SQLite database |
 | `/opt/dns-manager/backups/` | Backups |
 | `/opt/dns-manager/admin-password.txt` | Admin password from install time |
@@ -195,6 +195,24 @@ Most common causes: a missing or too-short `FLASK_SECRET_KEY` or `MFA_ENCRYPTION
 re-run the installer, or add `MFA_ENCRYPTION_KEY=` followed by the output of
 `python3 -c "import secrets; print(secrets.token_hex(32))"`), a database file the
 `dns-manager` user can't write, or port 5000 already taken.
+
+### Back up the 2FA encryption key
+
+A database backup alone does not bring 2FA back: the TOTP secrets and backup codes in it only
+open with the `MFA_ENCRYPTION_KEY` they were written under. Keep a copy of the key off the
+server, and **apart from the database backups** (a password manager or secret store), so that a
+single stolen backup never holds both.
+
+```bash
+# The key itself
+sudo grep '^MFA_ENCRYPTION_KEY=' /opt/dns-manager/.env
+# A fingerprint, to check a stored copy against the server without showing the key
+sudo grep '^MFA_ENCRYPTION_KEY=' /opt/dns-manager/.env | cut -d= -f2- | tr -d '\n' | sha256sum | cut -c1-12
+```
+
+On a rebuilt server, put the line back in `/opt/dns-manager/.env` before the API starts. The
+installer keeps an existing key and only generates one when it is missing. Copy the key again
+after every rotation.
 
 ### Rotate the 2FA encryption key
 
