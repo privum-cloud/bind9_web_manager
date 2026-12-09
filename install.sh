@@ -702,7 +702,14 @@ NGINXCONF
 configure_firewall() {
     log_info "Configuring firewall..."
 
+    # SSH first: these rules are added whether or not the firewall is on, and
+    # whoever enables it later must not lock themselves out of the server.
+    local ssh_port
+    ssh_port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+    ssh_port=${ssh_port:-22}
+
     if command -v ufw &> /dev/null; then
+        ufw allow "${ssh_port}/tcp" comment "SSH" 2>/dev/null || true
         ufw allow 53/tcp comment "DNS TCP" 2>/dev/null || true
         ufw allow 53/udp comment "DNS UDP" 2>/dev/null || true
         if [ "$MODE" == "master" ]; then
@@ -715,7 +722,11 @@ configure_firewall() {
                 comment "DNS Manager slave-agent (master only)" 2>/dev/null || true
         fi
         log_success "UFW rules added"
+        if ! ufw status 2>/dev/null | grep -q "^Status: active"; then
+            log_warn "UFW is installed but inactive: the rules above take effect after 'ufw enable'."
+        fi
     elif command -v firewall-cmd &> /dev/null; then
+        firewall-cmd --permanent --add-port="${ssh_port}/tcp" 2>/dev/null || true
         firewall-cmd --permanent --add-service=dns 2>/dev/null || true
         if [ "$MODE" == "master" ]; then
             firewall-cmd --permanent --add-service=http 2>/dev/null || true
