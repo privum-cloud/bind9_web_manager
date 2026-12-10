@@ -835,8 +835,8 @@ EOF
         chown root:root "${INSTALL_DIR}/slave-token.txt"
         log_success "Slave token generated"
     else
-        log_warn "Could not generate slave token automatically"
-        SLAVE_TOKEN="<generate in web interface>"
+        log_warn "Could not generate a slave token; create one with the API call shown at the end"
+        SLAVE_TOKEN="<TOKEN>"
     fi
 }
 
@@ -847,7 +847,9 @@ print_master_summary() {
     else
         ADMIN_PASS="(unchanged: the existing admin account was kept)"
     fi
-    SLAVE_TOKEN=$(cat "${INSTALL_DIR}/slave-token.txt" 2>/dev/null || echo "<generate in web interface>")
+    # There is no token screen in the web interface: tokens come from this
+    # installer or from POST /api/slaves/tokens.
+    SLAVE_TOKEN=$(cat "${INSTALL_DIR}/slave-token.txt" 2>/dev/null || echo "<TOKEN>")
 
     echo ""
     echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
@@ -879,8 +881,11 @@ print_master_summary() {
     echo -e "  ${GREEN}    --master-ip=${SERVER_IP} \\\\${NC}"
     echo -e "  ${GREEN}    --token=${SLAVE_TOKEN}${NC}"
     echo ""
-    echo -e "${YELLOW}  ⚠ Token saved to: ${INSTALL_DIR}/slave-token.txt${NC}"
-    echo -e "${YELLOW}  ⚠ Generate more tokens with: curl -X POST http://<this-host>/api/slaves/tokens \\${NC}"
+    if [ -f "${INSTALL_DIR}/slave-token.txt" ]; then
+        echo -e "${YELLOW}  ⚠ Token saved to: ${INSTALL_DIR}/slave-token.txt${NC}"
+    fi
+    echo -e "${YELLOW}  ⚠ A token joins one slave and expires after 24 hours.${NC}"
+    echo -e "${YELLOW}  ⚠ Create one per extra slave: curl -X POST http://<this-host>/api/slaves/tokens \\\\${NC}"
     echo -e "${YELLOW}      -H \"Authorization: Bearer <admin-jwt>\"${NC}"
     echo ""
     echo -e "${CYAN}Service Management:${NC}"
