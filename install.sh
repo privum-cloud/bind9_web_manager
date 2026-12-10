@@ -456,7 +456,15 @@ configure_bind_master() {
         if [ -s "$NAMED_CONF_LOCAL" ]; then
             NAMED_CONF_LOCAL_BACKUP="${NAMED_CONF_LOCAL}.bak-$(date +%Y%m%d-%H%M%S)"
             cp -a "$NAMED_CONF_LOCAL" "$NAMED_CONF_LOCAL_BACKUP"
-            log_warn "Replacing $NAMED_CONF_LOCAL; previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            # A warning only when zones are dropped: on a first install this is
+            # the package's commented default, and warning there every time
+            # teaches people to skip the installer's warnings.
+            REPLACED_ZONES=$(grep -cE '^[[:space:]]*zone[[:space:]]+"' "$NAMED_CONF_LOCAL_BACKUP" || true)
+            if [ "${REPLACED_ZONES:-0}" -gt 0 ]; then
+                log_warn "Replacing $NAMED_CONF_LOCAL, which declared ${REPLACED_ZONES} zone(s); previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            else
+                log_info "Replacing the default $NAMED_CONF_LOCAL (no zones declared); previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            fi
         fi
         sed "s|{{RNDC_KEY_PATH}}|${RNDC_KEY_PATH}|g" \
             "${TEMP_DIR}/configs/bind/named.conf.local.master.template" > "$NAMED_CONF_LOCAL"
