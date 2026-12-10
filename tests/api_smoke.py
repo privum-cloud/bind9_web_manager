@@ -5,7 +5,7 @@ tests/integration).
     cd web-manager && pip install -r requirements.txt
     python ../tests/api_smoke.py
 """
-import os, sys, tempfile, json, time
+import base64, os, sys, tempfile, json, time
 d = tempfile.mkdtemp()
 os.environ['DATABASE_URL'] = f'sqlite:///{d}/t.db'
 os.environ['ADMIN_INITIAL_PASSWORD'] = 'InitialPassw0rd!!'
@@ -113,6 +113,11 @@ with app.app_context():
 a = login('tf','Twofactor-pass-123', ip='203.0.113.81').json['token']
 b = login('tf','Twofactor-pass-123', ip='203.0.113.82').json['token']
 r = c.post('/api/auth/2fa/setup', headers=H(a)); sec2 = r.json.get('secret')
+qr = r.json.get('qr_code') or ''
+qr_svg = base64.b64decode(qr.split(',', 1)[1]).decode() if qr.startswith('data:image/svg+xml;base64,') else ''
+check('2FA QR code is an SVG with a white background', '<svg' in qr_svg and 'viewBox' in qr_svg
+      and 'fill="white"' in qr_svg, qr[:60])
+check('2FA setup works without Pillow', 'PIL' not in sys.modules)
 r = c.post('/api/auth/2fa/verify', json={'code': pyotp.TOTP(sec2).now()}, headers=H(a))
 check('2FA enable returns a new token', r.status_code == 200 and r.json.get('token'), (r.status_code, r.json))
 a2 = r.json.get('token')
