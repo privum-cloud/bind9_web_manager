@@ -930,10 +930,17 @@ install_dependencies_slave() {
 
     $PKG_UPDATE
 
+    # python3 (with venv) runs the slave agent, and cron runs the heartbeat.
+    # Minimal systems ship without them: the agent step then failed with
+    # "python3: command not found", and the heartbeat was never scheduled.
+    # cron without its recommends, which pull in a mail server on Debian.
     if [ "$DISTRO_FAMILY" == "debian" ]; then
-        $PKG_INSTALL bind9 bind9-utils bind9-dnsutils curl jq
+        $PKG_INSTALL bind9 bind9-utils bind9-dnsutils curl jq python3 python3-venv
+        $PKG_INSTALL --no-install-recommends cron
+        systemctl enable --now cron >/dev/null 2>&1 || true
     else
-        $PKG_INSTALL bind bind-utils curl jq
+        $PKG_INSTALL bind bind-utils curl jq python3 cronie
+        systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 
     log_success "Dependencies installed"
