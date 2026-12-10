@@ -14,8 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.12: Ubuntu 24.04. 3.13: Debian 13. 3.14: newer distributions.
-        python-version: ['3.12', '3.13', '3.14']
+        # 3.10: Ubuntu 22.04. 3.11: Debian 12. 3.12: Ubuntu 24.04. 3.13: Debian 13.
+        # 3.14: newer distributions. Below 3.10 the pinned dependencies do not install.
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

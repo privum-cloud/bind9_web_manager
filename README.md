@@ -66,8 +66,10 @@ A longer walkthrough, with screenshots and the feature comparison, lives on the
 
 ## Quick start
 
-Requires **Ubuntu 22.04 / 24.04** or **Rocky Linux 8 / 9**, with Python 3.9+, Node.js 20 and
-BIND 9.16+ (the installer pulls what's missing).
+Requires **Debian 12 / 13** or **Ubuntu 22.04 / 24.04**, with Python 3.10+, Node.js 20 and
+BIND 9.18+ (the installer pulls what's missing). CI installs a primary and a secondary on each
+of these releases, end to end, on every change and weekly. RHEL-family systems (Rocky,
+AlmaLinux) are not supported for now: their default Python 3 is older than 3.10.
 
 ### Primary server
 

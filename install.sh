@@ -269,6 +269,18 @@ detect_distro() {
     fi
 }
 
+# The pinned dependencies need Python 3.10 or newer. Without this check an
+# older system fails deep inside pip with "No matching distribution".
+require_python() {
+    local version
+    version=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "none")
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+        log_error "Python 3.10 or newer is required; this system has: ${version}."
+        log_error "Debian 12 and 13 and Ubuntu 22.04 and 24.04 provide it."
+        exit 1
+    fi
+}
+
 generate_secret_key() {
     python3 -c "import secrets; print(secrets.token_hex(32))"
 }
@@ -1314,6 +1326,7 @@ main() {
     if [ "$MODE" == "master" ]; then
         log_info "Installing PRIVUM DNS Manager (Master)..."
         install_dependencies_master
+        require_python
         download_source
         configure_bind_master
         install_api
@@ -1327,6 +1340,7 @@ main() {
     else
         log_info "Installing PRIVUM DNS Manager (Slave)..."
         install_dependencies_slave
+        require_python
         download_source
         fetch_master_config
         configure_bind_slave
