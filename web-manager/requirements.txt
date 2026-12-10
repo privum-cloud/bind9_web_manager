@@ -19,9 +19,10 @@ qrcode[pil]==7.4.2
 # DNS utilities
 dnspython==2.9.2
 
-# Database (PostgreSQL)
-SQLAlchemy==2.0.23
-psycopg2-binary==2.9.9
+# Database (SQLite, built into Python). A PostgreSQL DATABASE_URL would also
+# need a driver such as psycopg2-binary, which is deliberately not installed.
+# SQLAlchemy 2.0.31+ is needed on Python 3.13 and newer.
+SQLAlchemy==2.0.59
 Flask-SQLAlchemy==3.1.1
 
 # WSGI Server

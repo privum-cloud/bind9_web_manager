@@ -11,11 +11,16 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12: Ubuntu 24.04. 3.13: Debian 13. 3.14: newer distributions.
+        python-version: ['3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
           pip install -r web-manager/requirements.txt -r slave-agent/requirements.txt pip-audit
@@ -32,10 +37,14 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'debian:13']
     steps:
       - uses: actions/checkout@v4
       - name: Zone write path against BIND 9
-        run: tests/integration/run.sh
+        run: tests/integration/run.sh ${{ matrix.image }}
 
   frontend:
     runs-on: ubuntu-24.04

@@ -257,6 +257,15 @@ generate_secret_key() {
     python3 -c "import secrets; print(secrets.token_hex(32))"
 }
 
+# Run a command as the service user with a clean environment, as `sudo -u`
+# did, but without needing sudo: minimal Debian/Ubuntu systems and containers
+# installed as root often lack it, while runuser ships with util-linux.
+# Leading NAME=value arguments are passed to env and set for the command.
+as_service_user() {
+    runuser -u "${SERVICE_USER}" -- env -i PATH=/usr/local/bin:/usr/bin:/bin \
+        LANG=C.UTF-8 HOME="${INSTALL_DIR}" "$@"
+}
+
 generate_admin_password() {
     python3 -c "import secrets; import string; chars = string.ascii_letters + string.digits; print(''.join(secrets.choice(chars) for _ in range(16)))"
 }
@@ -312,7 +321,7 @@ install_dependencies_master() {
     if [ "$DISTRO_FAMILY" == "debian" ]; then
         $PKG_INSTALL \
             bind9 \
-            bind9utils \
+            bind9-utils \
             bind9-dnsutils \
             python3 \
             python3-pip \
@@ -620,11 +629,14 @@ create_admin_user() {
     # local user in /proc while Python runs. A re-run never resets the
     # password of an admin that is already in use: only an account nobody has
     # logged in to yet (the one the API seeds on first start) is given a new one.
+    # Write it BEFORE the chown: with fs.protected_regular (the default on Ubuntu
+    # and Debian) the kernel refuses even root an O_CREAT open of a file in /tmp
+    # that root does not own, so writing after the chown failed every install.
     ADMIN_PASSWORD_FILE=$(mktemp)
-    chown "${SERVICE_USER}" "$ADMIN_PASSWORD_FILE"
     chmod 600 "$ADMIN_PASSWORD_FILE"
     printf '%s' "${ADMIN_PASSWORD}" > "$ADMIN_PASSWORD_FILE"
-    ADMIN_RESULT=$(sudo -u ${SERVICE_USER} env ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE}" \
+    chown "${SERVICE_USER}" "$ADMIN_PASSWORD_FILE"
+    ADMIN_RESULT=$(as_service_user ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE}" \
         "${INSTALL_DIR}/venv/bin/python" << EOF
 import os
 import sys
@@ -802,7 +814,7 @@ generate_slave_token() {
 
     cd "${INSTALL_DIR}"
     # Run as dns-manager user to ensure correct database permissions
-    SLAVE_TOKEN=$(sudo -u ${SERVICE_USER} "${INSTALL_DIR}/venv/bin/python" << 'EOF'
+    SLAVE_TOKEN=$(as_service_user "${INSTALL_DIR}/venv/bin/python" << 'EOF'
 import sys
 sys.path.insert(0, '/opt/dns-manager')
 from app import app
@@ -889,7 +901,7 @@ install_dependencies_slave() {
     $PKG_UPDATE
 
     if [ "$DISTRO_FAMILY" == "debian" ]; then
-        $PKG_INSTALL bind9 bind9utils bind9-dnsutils curl jq
+        $PKG_INSTALL bind9 bind9-utils bind9-dnsutils curl jq
     else
         $PKG_INSTALL bind bind-utils curl jq
     fi
