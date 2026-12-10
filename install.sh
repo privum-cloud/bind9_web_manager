@@ -34,6 +34,7 @@ MODE=""
 MASTER_IP=""
 MASTER_TOKEN=""
 RESET_BIND_CONFIG=""
+SOURCE_DIR=""
 
 # Configuration
 INSTALL_DIR="/opt/dns-manager"
@@ -112,6 +113,9 @@ show_usage() {
     echo "  --allow-recursion=<LIST>"
     echo "                        Who may use this server as a resolver"
     echo "                        (default: localhost; localnets)"
+    echo "  --source-dir=<PATH>   Install from a local copy of this repository"
+    echo "                        instead of downloading it (offline installs,"
+    echo "                        testing a branch)"
     echo "  --reset-bind-config   Rebuild named.conf.local from the template,"
     echo "                        DISCARDING the zones declared in it (a backup"
     echo "                        is kept). Without this, re-running the installer"
@@ -170,6 +174,9 @@ parse_arguments() {
             --reset-bind-config)
                 RESET_BIND_CONFIG="yes"
                 ;;
+            --source-dir=*)
+                SOURCE_DIR="${arg#*=}"
+                ;;
             --help|-h)
                 show_usage
                 ;;
@@ -193,6 +200,15 @@ parse_arguments() {
         fi
         if [ -z "$MASTER_TOKEN" ]; then
             log_error "Integration token is required for slave installation (--token=<TOKEN>)"
+            exit 1
+        fi
+    fi
+
+    if [ -n "$SOURCE_DIR" ]; then
+        # Absolute now: download_source changes into a temporary directory first.
+        if ! SOURCE_DIR="$(cd "$SOURCE_DIR" 2>/dev/null && pwd)" \
+            || [ ! -f "${SOURCE_DIR}/install.sh" ] || [ ! -d "${SOURCE_DIR}/web-manager" ]; then
+            log_error "--source-dir must be a copy of this repository (install.sh and web-manager/)"
             exit 1
         fi
     fi
@@ -280,6 +296,15 @@ download_source() {
     TEMP_DIR=$(mktemp -d /tmp/dns-manager-install.XXXXXXXXXX)
     trap 'rm -rf "$TEMP_DIR"' EXIT
     cd "$TEMP_DIR"
+
+    if [ -n "$SOURCE_DIR" ]; then
+        # Build artefacts and git metadata are left behind: the installer
+        # creates its own virtualenv and runs npm ci.
+        tar -C "$SOURCE_DIR" --exclude=.git --exclude=node_modules --exclude=venv \
+            --exclude=__pycache__ -cf - . | tar -xf -
+        log_success "Using the local source in ${SOURCE_DIR}"
+        return 0
+    fi
 
     # Try to download release tarball
     if curl -fsSL "$RELEASE_URL" -o dns-manager.tar.gz 2>/dev/null; then
