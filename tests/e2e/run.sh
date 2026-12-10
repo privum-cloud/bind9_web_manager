@@ -43,6 +43,9 @@ cleanup() {
             docker exec "$c" journalctl --no-pager -n 60 \
                 -u dns-manager-api -u named -u nginx -u slave-agent -u cron 2>/dev/null \
                 | sed "s/^/[$c] /" || true
+            # gunicorn writes Python errors to its own log, not to the journal.
+            docker exec "$c" tail -n 40 /var/log/dns-manager/error.log 2>/dev/null \
+                | sed "s/^/[$c error.log] /" || true
         done
     fi
     docker rm -f "$MASTER" "$SLAVE" >/dev/null 2>&1 || true
