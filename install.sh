@@ -34,6 +34,7 @@ MODE=""
 MASTER_IP=""
 MASTER_TOKEN=""
 RESET_BIND_CONFIG=""
+SOURCE_DIR=""
 
 # Configuration
 INSTALL_DIR="/opt/dns-manager"
@@ -112,6 +113,9 @@ show_usage() {
     echo "  --allow-recursion=<LIST>"
     echo "                        Who may use this server as a resolver"
     echo "                        (default: localhost; localnets)"
+    echo "  --source-dir=<PATH>   Install from a local copy of this repository"
+    echo "                        instead of downloading it (offline installs,"
+    echo "                        testing a branch)"
     echo "  --reset-bind-config   Rebuild named.conf.local from the template,"
     echo "                        DISCARDING the zones declared in it (a backup"
     echo "                        is kept). Without this, re-running the installer"
@@ -170,6 +174,9 @@ parse_arguments() {
             --reset-bind-config)
                 RESET_BIND_CONFIG="yes"
                 ;;
+            --source-dir=*)
+                SOURCE_DIR="${arg#*=}"
+                ;;
             --help|-h)
                 show_usage
                 ;;
@@ -193,6 +200,15 @@ parse_arguments() {
         fi
         if [ -z "$MASTER_TOKEN" ]; then
             log_error "Integration token is required for slave installation (--token=<TOKEN>)"
+            exit 1
+        fi
+    fi
+
+    if [ -n "$SOURCE_DIR" ]; then
+        # Absolute now: download_source changes into a temporary directory first.
+        if ! SOURCE_DIR="$(cd "$SOURCE_DIR" 2>/dev/null && pwd)" \
+            || [ ! -f "${SOURCE_DIR}/install.sh" ] || [ ! -d "${SOURCE_DIR}/web-manager" ]; then
+            log_error "--source-dir must be a copy of this repository (install.sh and web-manager/)"
             exit 1
         fi
     fi
@@ -253,6 +269,18 @@ detect_distro() {
     fi
 }
 
+# The pinned dependencies need Python 3.10 or newer. Without this check an
+# older system fails deep inside pip with "No matching distribution".
+require_python() {
+    local version
+    version=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "none")
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+        log_error "Python 3.10 or newer is required; this system has: ${version}."
+        log_error "Debian 12 and 13 and Ubuntu 22.04 and 24.04 provide it."
+        exit 1
+    fi
+}
+
 generate_secret_key() {
     python3 -c "import secrets; print(secrets.token_hex(32))"
 }
@@ -280,6 +308,15 @@ download_source() {
     TEMP_DIR=$(mktemp -d /tmp/dns-manager-install.XXXXXXXXXX)
     trap 'rm -rf "$TEMP_DIR"' EXIT
     cd "$TEMP_DIR"
+
+    if [ -n "$SOURCE_DIR" ]; then
+        # Build artefacts and git metadata are left behind: the installer
+        # creates its own virtualenv and runs npm ci.
+        tar -C "$SOURCE_DIR" --exclude=.git --exclude=node_modules --exclude=venv \
+            --exclude=__pycache__ -cf - . | tar -xf -
+        log_success "Using the local source in ${SOURCE_DIR}"
+        return 0
+    fi
 
     # Try to download release tarball
     if curl -fsSL "$RELEASE_URL" -o dns-manager.tar.gz 2>/dev/null; then
@@ -431,7 +468,15 @@ configure_bind_master() {
         if [ -s "$NAMED_CONF_LOCAL" ]; then
             NAMED_CONF_LOCAL_BACKUP="${NAMED_CONF_LOCAL}.bak-$(date +%Y%m%d-%H%M%S)"
             cp -a "$NAMED_CONF_LOCAL" "$NAMED_CONF_LOCAL_BACKUP"
-            log_warn "Replacing $NAMED_CONF_LOCAL; previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            # A warning only when zones are dropped: on a first install this is
+            # the package's commented default, and warning there every time
+            # teaches people to skip the installer's warnings.
+            REPLACED_ZONES=$(grep -cE '^[[:space:]]*zone[[:space:]]+"' "$NAMED_CONF_LOCAL_BACKUP" || true)
+            if [ "${REPLACED_ZONES:-0}" -gt 0 ]; then
+                log_warn "Replacing $NAMED_CONF_LOCAL, which declared ${REPLACED_ZONES} zone(s); previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            else
+                log_info "Replacing the default $NAMED_CONF_LOCAL (no zones declared); previous version kept at $NAMED_CONF_LOCAL_BACKUP"
+            fi
         fi
         sed "s|{{RNDC_KEY_PATH}}|${RNDC_KEY_PATH}|g" \
             "${TEMP_DIR}/configs/bind/named.conf.local.master.template" > "$NAMED_CONF_LOCAL"
@@ -905,10 +950,17 @@ install_dependencies_slave() {
 
     $PKG_UPDATE
 
+    # python3 (with venv) runs the slave agent, and cron runs the heartbeat.
+    # Minimal systems ship without them: the agent step then failed with
+    # "python3: command not found", and the heartbeat was never scheduled.
+    # cron without its recommends, which pull in a mail server on Debian.
     if [ "$DISTRO_FAMILY" == "debian" ]; then
-        $PKG_INSTALL bind9 bind9-utils bind9-dnsutils curl jq
+        $PKG_INSTALL bind9 bind9-utils bind9-dnsutils curl jq python3 python3-venv
+        $PKG_INSTALL --no-install-recommends cron
+        systemctl enable --now cron >/dev/null 2>&1 || true
     else
-        $PKG_INSTALL bind bind-utils curl jq
+        $PKG_INSTALL bind bind-utils curl jq python3 cronie
+        systemctl enable --now crond >/dev/null 2>&1 || true
     fi
 
     log_success "Dependencies installed"
@@ -1274,6 +1326,7 @@ main() {
     if [ "$MODE" == "master" ]; then
         log_info "Installing PRIVUM DNS Manager (Master)..."
         install_dependencies_master
+        require_python
         download_source
         configure_bind_master
         install_api
@@ -1287,6 +1340,7 @@ main() {
     else
         log_info "Installing PRIVUM DNS Manager (Slave)..."
         install_dependencies_slave
+        require_python
         download_source
         fetch_master_config
         configure_bind_slave

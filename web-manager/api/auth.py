@@ -484,6 +484,7 @@ def logout(current_user):
 def setup_2fa(current_user):
     """Initialize 2FA setup - generates secret and returns QR code"""
     import qrcode
+    import qrcode.image.svg
     import io
     import base64
 
@@ -494,20 +495,20 @@ def setup_2fa(current_user):
     secret = current_user.generate_totp_secret()
     totp_uri = current_user.get_totp_uri()
 
-    # Generate QR code as base64
-    qr = qrcode.QRCode(version=1, box_size=10, border=5)
+    # SVG drawn by qrcode itself, black on white. A PNG needed Pillow, an image
+    # library used for nothing else here, whose fixed releases no longer
+    # install on Python 3.10 (Ubuntu 22.04).
+    qr = qrcode.QRCode(version=1, box_size=10, border=5,
+                       image_factory=qrcode.image.svg.SvgPathFillImage)
     qr.add_data(totp_uri)
     qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-
-    # Convert to base64
     buffer = io.BytesIO()
-    img.save(buffer, format='PNG')
+    qr.make_image().save(buffer)
     qr_base64 = base64.b64encode(buffer.getvalue()).decode()
 
     return jsonify({
         'secret': secret,
-        'qr_code': f'data:image/png;base64,{qr_base64}',
+        'qr_code': f'data:image/svg+xml;base64,{qr_base64}',
         'uri': totp_uri
     })
 

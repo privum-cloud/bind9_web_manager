@@ -79,7 +79,7 @@ DNS management system for BIND9 with native installation via shell scripts. No D
 **Purpose:** REST API for management
 
 **Stack:**
-- Python 3.9+
+- Python 3.10+
 - Flask 3.0 + Blueprints
 - SQLAlchemy 2.0 (ORM)
 - SQLite (database)
@@ -206,8 +206,9 @@ WantedBy=multi-user.target
 
 ## Supported Operating Systems
 
+- Debian 12 / 13
 - Ubuntu 22.04 / 24.04
-- Debian 11 / 12
-- RHEL 8 / 9
-- Rocky Linux 8 / 9
-- AlmaLinux 8 / 9
+
+These are the releases the `install-e2e` CI job installs on. The installer still has
+RHEL-family code paths (RHEL, Rocky, AlmaLinux), but they are untested, and the default
+Python 3 there (3.6 on 8, 3.9 on 9) is older than the 3.10 the dependencies need.

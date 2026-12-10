@@ -14,10 +14,8 @@ python-dotenv==1.2.2
 bcrypt==4.1.2
 Flask-Limiter==3.5.0
 pyotp==2.9.0
-qrcode[pil]==7.4.2
-
-# DNS utilities
-dnspython==2.9.2
+# QR code for 2FA setup, drawn as SVG: no Pillow needed
+qrcode==7.4.2
 
 # Database (SQLite, built into Python). A PostgreSQL DATABASE_URL would also
 # need a driver such as psycopg2-binary, which is deliberately not installed.

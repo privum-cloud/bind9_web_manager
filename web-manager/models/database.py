@@ -3,12 +3,15 @@ DNS Web Manager - Database Configuration
 SQLAlchemy setup with Flask integration
 Supports both PostgreSQL and SQLite
 """
+from contextlib import contextmanager
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
+import fcntl
 import secrets
 import sqlite3
 import os
+import tempfile
 
 # Initialize SQLAlchemy
 db = SQLAlchemy()
@@ -52,7 +55,7 @@ def init_db(app):
     db.init_app(app)
 
     # Create tables and initial data
-    with app.app_context():
+    with app.app_context(), _init_lock():
         create_tables()
         seed_initial_data()
         # Encrypt 2FA data left in plaintext by older versions, and re-key data
@@ -61,6 +64,37 @@ def init_db(app):
         migrate_mfa_storage()
 
     return db
+
+
+@contextmanager
+def _init_lock():
+    """Let one process at a time create, seed and migrate the database.
+
+    gunicorn's workers each run init_db() on import. On a fresh install they
+    all found no tables and created them together, and the loser died with
+    "table users already exists": gunicorn then exited and the install failed.
+
+    For SQLite the lock file sits next to the database, so every process that
+    opens it shares the lock: the service runs with PrivateTmp, and the
+    installer opens the database from outside the service. Other databases
+    fall back to the temp dir, which covers the workers of one service.
+    """
+    url = db.engine.url
+    if url.get_backend_name() == 'sqlite' and url.database and url.database != ':memory:':
+        lock_path = os.path.abspath(url.database) + '.init-lock'
+    else:
+        lock_path = os.path.join(tempfile.gettempdir(), 'dns-manager-db-init.lock')
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.geteuid() == 0:
+            # Root running a maintenance command (docs/OPERATIONS.md) must not
+            # leave a lock that the service user can no longer open.
+            parent = os.stat(os.path.dirname(lock_path))
+            os.fchown(fd, parent.st_uid, parent.st_gid)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
 
 
 def create_tables():

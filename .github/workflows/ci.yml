@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly as well: distributions change under an unchanged repository, which
+  # is how Debian 13 and Python 3.13 broke fresh installs.
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,8 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.12: Ubuntu 24.04. 3.13: Debian 13. 3.14: newer distributions.
-        python-version: ['3.12', '3.13', '3.14']
+        # 3.10: Ubuntu 22.04. 3.11: Debian 12. 3.12: Ubuntu 24.04. 3.13: Debian 13.
+        # 3.14: newer distributions. Below 3.10 the pinned dependencies do not install.
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,6 +36,8 @@ jobs:
         run: python tests/api_smoke.py
       - name: SSO token validation test
         run: python tests/sso_smoke.py
+      - name: First start from several workers at once
+        run: python tests/db_init_race.py
       - name: Dependency audit
         run: |
           pip-audit -r web-manager/requirements.txt
@@ -69,6 +77,30 @@ jobs:
       - name: Shell syntax
         run: |
           bash -n install.sh
-          bash -n tests/integration/run.sh tests/integration/container.sh
+          bash -n tests/integration/run.sh tests/integration/container.sh tests/e2e/run.sh
       - name: Installer functions
         run: bash tests/installer/heartbeat_cron.sh
+
+  install-e2e:
+    # The real installer on a bare systemd host, as root, from this checkout:
+    # master, then a slave joined with the printed token, then the master
+    # installer again over the live install. About 10 minutes per image.
+    # RHEL-family hosts are not covered.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install master and slave, check, install again
+        run: tests/e2e/run.sh ${{ matrix.image }}
+        env:
+          E2E_LOG_DIR: ${{ runner.temp }}/e2e-logs
+      - name: Keep the installer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-e2e-logs-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/e2e-logs
