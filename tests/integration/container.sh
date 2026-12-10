@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs inside a throwaway ubuntu:24.04 container (see run.sh): installs BIND,
+# Runs inside a throwaway Debian or Ubuntu container (see run.sh): installs BIND,
 # starts named with the master template and runs bind_test.py against it.
 set -e
 export DEBIAN_FRONTEND=noninteractive
