@@ -69,6 +69,13 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      # What ships (the built bundle's dependencies) must have no known
+      # vulnerability at all. Build tools are held to "no critical": a critical
+      # one in the Vite dev server (CVE-2026-140097) sat here unnoticed.
+      - name: Dependency audit
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=critical
 
   installer:
     runs-on: ubuntu-24.04
