@@ -115,7 +115,7 @@ DNS management system for BIND9 with native installation via shell scripts. No D
 
 **Stack:**
 - React 18 + TypeScript
-- Vite 5 (build tool)
+- Vite 6 (build tool)
 - Tailwind CSS 3
 - React Query (data fetching)
 - Axios (HTTP client)
